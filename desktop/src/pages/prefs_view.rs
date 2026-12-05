@@ -1,0 +1,1681 @@
+//! Application preferences organized into seven Kuroha-native sections.
+
+use crate::catalog::chip_button;
+use crate::controls::{InputSignal, InputField};
+use crate::store::{ContentArea, NsfwFilter, AppPrefs, LibraryStore, SyncState};
+use crate::{
+    CLR_ACCENT, CLR_ACCENT_FG, CLR_BG, CLR_FAINT, CLR_HOVER, CLR_LINE, CLR_MUTED, CLR_RULE,
+    CLR_SURFACE, CLR_TEXT, fonts, u,
+};
+use gpui::{
+    AnimationExt as _,
+    AnyElement, App, AppContext, Context, Entity, FontWeight, InteractiveElement, IntoElement,
+    ParentElement, Render, SharedString, StatefulInteractiveElement, Styled, Window, div,
+    prelude::FluentBuilder,
+};
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SettingsTab {
+    Appearance = 0,
+    Reader = 1,
+    Downloads = 2,
+    StorageNetwork = 3,
+    Services = 4,
+    Backups = 5,
+    Privacy = 6,
+}
+
+impl SettingsTab {
+    const ALL: [(Self, &'static str, &'static str); 7] = [
+        (Self::Appearance, "icons/palette.svg", "Appearance"),
+        (Self::Reader, "icons/book-open.svg", "Reader settings"),
+        (Self::Downloads, "icons/download.svg", "Downloads"),
+        (Self::StorageNetwork, "icons/globe.svg", "Storage & Network"),
+        (Self::Services, "icons/refresh-cw.svg", "Services & Sync"),
+        (Self::Backups, "icons/archive.svg", "Backup & Restore"),
+        (Self::Privacy, "icons/shield.svg", "Privacy & Content"),
+    ];
+}
+
+pub struct PreferencesView {
+    store: Entity<LibraryStore>,
+    active_tab: usize,
+    covers_cleared: bool,
+    pages_cleared: bool,
+    http_cache_cleared: bool,
+    cookies_cleared: bool,
+    explore_reset: bool,
+    sync_host: Entity<InputField>,
+    sync_key: Entity<InputField>,
+    solver_input: Entity<InputField>,
+    discord_app_input: Entity<InputField>,
+    category_input: Entity<InputField>,
+    pending_tracker: Option<i64>,
+    tracker_msg: String,
+    password_tracker: Option<i64>,
+    user_input: Entity<InputField>,
+    pass_input: Entity<InputField>,
+    backup_msg: String,
+    downloads_rebuilt: bool,
+}
+
+impl PreferencesView {
+    pub fn new(store: Entity<LibraryStore>, cx: &mut Context<Self>) -> Self {
+        cx.observe(&store, |_, _, cx| cx.notify()).detach();
+
+        let make_input = |placeholder: &str, initial: &str, cx: &mut Context<Self>| {
+            let ph = placeholder.to_string();
+            let val = initial.to_string();
+            cx.new(|cx| {
+                let mut input = InputField::new(ph, cx);
+                input.text = val;
+                input.icon = false;
+                input
+            })
+        };
+
+        let make_sync_field = |placeholder: &str, initial: &str, cx: &mut Context<Self>| {
+            let input = make_input(placeholder, initial, cx);
+            cx.subscribe(&input, |this, _, _: &InputSignal, cx| this.trigger_sync(cx))
+                .detach();
+            input
+        };
+
+        let sync_cfg = store.read(cx).sync_account().clone();
+        let sync_host = make_sync_field("Server URL, e.g. http://10.0.0.5:8282", &sync_cfg.host, cx);
+        let sync_key = make_sync_field("API key", &sync_cfg.key, cx);
+
+        let active_solver_url = store.read(cx).active_solver_url().to_string();
+        let solver_input = make_input("Optional, e.g. http://127.0.0.1:8191", &active_solver_url, cx);
+        cx.observe(&solver_input, |this, input, cx| {
+            let url = input.read(cx).text.clone();
+            this.store.update(cx, |s, cx| s.save_solver_url(&url, cx));
+        })
+        .detach();
+
+        let discord_app_id = store.read(cx).prefs().discord_app_id.clone();
+        let discord_app_input = make_input("Discord Application ID", &discord_app_id, cx);
+        cx.observe(&discord_app_input, |this, input, cx| {
+            let app_id = input.read(cx).text.trim().to_string();
+            this.store.update(cx, |s, cx| {
+                s.mutate_prefs(cx, |p| p.discord_app_id = app_id.clone());
+            });
+        })
+        .detach();
+
+        let category_input = make_input("New shelf name", "", cx);
+        cx.subscribe(&category_input, |this, _, _: &InputSignal, cx| {
+            this.create_category(cx);
+        })
+        .detach();
+
+        let user_input = make_input("Username", "", cx);
+        let pass_input = make_input("Password", "", cx);
+        pass_input.update(cx, |i, _| i.secret = true);
+        for field in [&user_input, &pass_input] {
+            cx.subscribe(field, |this, _, _: &InputSignal, cx| {
+                this.submit_password_login(cx);
+            })
+            .detach();
+        }
+
+
+
+        Self {
+            store,
+            active_tab: 0,
+            covers_cleared: false,
+            pages_cleared: false,
+            http_cache_cleared: false,
+            cookies_cleared: false,
+            explore_reset: false,
+            sync_host,
+            sync_key,
+            solver_input,
+            discord_app_input,
+            category_input,
+            pending_tracker: None,
+            tracker_msg: String::new(),
+            password_tracker: None,
+            user_input,
+            pass_input,
+            backup_msg: String::new(),
+            downloads_rebuilt: false,
+        }
+    }
+
+    fn create_category(&mut self, cx: &mut Context<Self>) {
+        let name = self.category_input.read(cx).text.clone();
+        self.store.update(cx, |s, cx| s.create_shelf(&name, cx));
+        self.category_input.update(cx, |i, cx| {
+            i.text.clear();
+            cx.notify();
+        });
+        crate::sync::run(self.store.clone(), cx);
+    }
+
+    fn submit_password_login(&mut self, cx: &mut Context<Self>) {
+        let Some(tracker) = self
+            .password_tracker
+            .filter(|_| self.pending_tracker.is_none())
+        else {
+            return;
+        };
+        let username = self.user_input.read(cx).text.trim().to_string();
+        let password = self.pass_input.read(cx).text.clone();
+        if username.is_empty() || password.is_empty() {
+            return;
+        }
+
+        self.pending_tracker = Some(tracker);
+        self.tracker_msg = format!("Signing in to {}…", crate::track::service_label(tracker));
+        cx.notify();
+
+        cx.spawn(async move |weak, cx| {
+            let outcome = cx
+                .background_executor()
+                .spawn(async move { crate::track::sign_in_password(tracker, &username, &password) })
+                .await;
+            let _ = weak.update(cx, |view, cx| {
+                view.pending_tracker = None;
+                view.tracker_msg = match outcome {
+                    Ok(creds) => {
+                        view.store.update(cx, |st, cx| st.store_tracker_login(tracker, Some(creds), cx));
+                        view.password_tracker = None;
+                        for input in [&view.user_input, &view.pass_input] {
+                            input.update(cx, |inp, _| inp.text.clear());
+                        }
+                        String::new()
+                    }
+                    Err(err) => err,
+                };
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn start_oauth_login(&mut self, tracker: i64, cx: &mut Context<Self>) {
+        let (auth_url, state_tok, pkce_verifier) = match crate::track::oauth_authorize_url(tracker) {
+            Ok(parts) => parts,
+            Err(err) => {
+                self.tracker_msg = err;
+                cx.notify();
+                return;
+            }
+        };
+
+        let (tx, rx) = futures::channel::oneshot::channel();
+        std::thread::spawn(move || {
+            let _ = tx.send(crate::track::complete_oauth(tracker, &state_tok, &pkce_verifier));
+        });
+
+        cx.open_url(&auth_url);
+        self.pending_tracker = Some(tracker);
+        self.tracker_msg = format!("Complete {} sign-in in your browser…", crate::track::service_label(tracker));
+        cx.notify();
+
+        cx.spawn(async move |weak, cx| {
+            let outcome = rx.await.unwrap_or_else(|_| Err("Signing in stopped.".into()));
+            let _ = weak.update(cx, |view, cx| {
+                view.pending_tracker = None;
+                view.tracker_msg = match outcome {
+                    Ok(creds) => {
+                        view.store.update(cx, |st, cx| st.store_tracker_login(tracker, Some(creds), cx));
+                        String::new()
+                    }
+                    Err(err) => err,
+                };
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn write_backup_archive(&mut self, cx: &mut Context<Self>) {
+        let (payload, total) = match self.store.read(cx).backup() {
+            Ok(pair) => pair,
+            Err(err) => {
+                self.backup_msg = err;
+                cx.notify();
+                return;
+            }
+        };
+        let home_dir = std::env::home_dir().unwrap_or_default();
+        let picker = cx.prompt_for_new_path(&home_dir, Some("kuroha.tachibk"));
+        cx.spawn(async move |weak, cx| {
+            let Ok(Ok(Some(out_path))) = picker.await else {
+                return;
+            };
+            let note = match std::fs::write(&out_path, payload) {
+                Ok(()) => format!("Saved {total} series to {}", out_path.display()),
+                Err(err) => format!("Couldn't save the backup: {err}"),
+            };
+            let _ = weak.update(cx, |view, cx| {
+                view.backup_msg = note;
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn choose_download_folder(&mut self, cx: &mut Context<Self>) {
+        let picker = cx.prompt_for_paths(gpui::PathPromptOptions {
+            files: false,
+            directories: true,
+            multiple: false,
+            prompt: Some("Choose".into()),
+        });
+        cx.spawn(async move |weak, cx| {
+            let Ok(Ok(Some(dirs))) = picker.await else {
+                return;
+            };
+            let Some(folder) = dirs.into_iter().next() else {
+                return;
+            };
+            let _ = weak.update(cx, |view, cx| {
+                update_download_prefs(&view.store, cx, |cfg| {
+                    cfg.download_dir = folder.display().to_string();
+                });
+            });
+        })
+        .detach();
+    }
+
+    fn load_backup_archive(&mut self, cx: &mut Context<Self>) {
+        let picker = cx.prompt_for_paths(gpui::PathPromptOptions {
+            files: true,
+            directories: false,
+            multiple: false,
+            prompt: Some("Import".into()),
+        });
+        cx.spawn(async move |weak, cx| {
+            let Ok(Ok(Some(files))) = picker.await else {
+                return;
+            };
+            let Some(file_path) = files.into_iter().next() else {
+                return;
+            };
+            let _ = weak.update(cx, |view, cx| {
+                let outcome = std::fs::read(&file_path)
+                    .map_err(|err| format!("Couldn't open the file: {err}"))
+                    .and_then(|bytes| view.store.update(cx, |st, cx| st.restore(bytes, cx)));
+                view.backup_msg = match outcome {
+                    Ok(restored) => {
+                        crate::sync::run(view.store.clone(), cx);
+                        format!("Restored {restored} series")
+                    }
+                    Err(err) => err,
+                };
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn trigger_sync(&mut self, cx: &mut Context<Self>) {
+        let url = self.sync_host.read(cx).text.clone();
+        let token = self.sync_key.read(cx).text.clone();
+        self.store.update(cx, |st, cx| st.save_sync_acct(&url, &token, cx));
+        crate::sync::run(self.store.clone(), cx);
+    }
+
+    fn render_appearance_pane(&self, cx: &App) -> AnyElement {
+        let cfg = self.store.read(cx).prefs();
+        let show_badges = !cfg.hide_progress_badges;
+        let compact_rail = cfg.compact_rail;
+        let oldest_first = cfg.chapters_oldest_first;
+
+        let st_badges = self.store.clone();
+        let badges_row = prefs_toggle_row(
+            "pref-badges",
+            "Reading progress indicators",
+            "Show reading progress badges on Home and Library cards.",
+            show_badges,
+            false,
+            false,
+            false,
+        )
+        .on_click(move |_, _, cx| {
+            st_badges.update(cx, |s, cx| {
+                s.mutate_prefs(cx, |p| p.hide_progress_badges = !p.hide_progress_badges);
+            });
+        });
+
+        let st_rail = self.store.clone();
+        let rail_row = prefs_toggle_row(
+            "pref-compact-rail",
+            "Compact navigation rail",
+            "Collapse the sidebar into icon-only navigation for more reading canvas.",
+            compact_rail,
+            false,
+            false,
+            true,
+        )
+        .on_click(move |_, _, cx| {
+            st_rail.update(cx, |s, cx| {
+                s.mutate_prefs(cx, |p| p.compact_rail = !p.compact_rail);
+            });
+        });
+
+        let st_oldest = self.store.clone();
+        let oldest_row = prefs_toggle_row(
+            "pref-oldest-first",
+            "Sort chapters oldest first",
+            "Display chapter lists in ascending order by default on series overview.",
+            oldest_first,
+            false,
+            false,
+            true,
+        )
+        .on_click(move |_, _, cx| {
+            st_oldest.update(cx, |s, cx| {
+                s.mutate_prefs(cx, |p| p.chapters_oldest_first = !p.chapters_oldest_first);
+            });
+        });
+
+        let light_now = crate::is_light();
+        let theme_row = setting_row(
+            "Theme",
+            "Switch between Kuroha's warm dark canvas and light editorial mode.".into(),
+            div()
+                .child(
+                    chip_button("theme-dark", "Dark", !light_now).on_click(|_, win, _| {
+                        crate::set_light(false);
+                        win.refresh();
+                    }),
+                )
+                .child(
+                    chip_button("theme-light", "Light", light_now).on_click(|_, win, _| {
+                        crate::set_light(true);
+                        win.refresh();
+                    }),
+                ),
+        )
+        .border_b_0();
+
+        div()
+            .child(section_card("Theme", vec![theme_row.into_any_element()]))
+            .child(section_card(
+                "Interface & Lists",
+                vec![
+                    badges_row.into_any_element(),
+                    rail_row.into_any_element(),
+                    oldest_row.into_any_element(),
+                ],
+            ))
+            .into_any_element()
+    }
+
+    fn render_reading_pane(&self, cx: &App) -> AnyElement {
+        let cfg = self.store.read(cx).prefs();
+        let active_mode = (cfg.scroll_vertical, cfg.rtl_layout && !cfg.scroll_vertical);
+        let mode_btn = |id: &'static str, title: &'static str, target: (bool, bool)| {
+            let st = self.store.clone();
+            chip_button(id, title, active_mode == target).on_click(move |_, _, cx| {
+                st.update(cx, |s, cx| {
+                    s.mutate_prefs(cx, |p| {
+                        p.scroll_vertical = target.0;
+                        if !target.0 {
+                            p.rtl_layout = target.1;
+                        }
+                    });
+                });
+            })
+        };
+
+        let mode_row = setting_row(
+            "Default reading mode",
+            "Layout used when opening a chapter; press V while reading to switch.".into(),
+            div()
+                .child(mode_btn("mode-ltr", "Left to right", (false, false)))
+                .child(mode_btn("mode-rtl", "Right to left", (false, true)))
+                .child(mode_btn("mode-vertical", "Webtoon", (true, false))),
+        );
+
+        let st_detect = self.store.clone();
+        let detect_row = prefs_toggle_row(
+            "pref-detect-mode",
+            "Autodetect reader mode",
+            "Automatically switch to Webtoon mode for long-strip manhwa and manhua.",
+            cfg.detect_reader_mode,
+            false,
+            false,
+            true,
+        )
+        .on_click(move |_, _, cx| {
+            st_detect.update(cx, |s, cx| {
+                s.mutate_prefs(cx, |p| p.detect_reader_mode = !p.detect_reader_mode);
+            });
+        });
+
+        let st_gaps = self.store.clone();
+        let gaps_row = prefs_toggle_row(
+            "pref-webtoon-gaps",
+            "Gaps in webtoon mode",
+            "Insert spacing between pages in continuous vertical scroll.",
+            cfg.webtoon_gaps,
+            false,
+            false,
+            true,
+        )
+        .on_click(move |_, _, cx| {
+            st_gaps.update(cx, |s, cx| {
+                s.mutate_prefs(cx, |p| p.webtoon_gaps = !p.webtoon_gaps);
+            });
+        });
+
+        let st_nums = self.store.clone();
+        let nums_row = prefs_toggle_row(
+            "pref-page-nums",
+            "Show page numbers",
+            "Display current page position in the reader overlay.",
+            !cfg.hide_page_number,
+            false,
+            false,
+            true,
+        )
+        .on_click(move |_, _, cx| {
+            st_nums.update(cx, |s, cx| {
+                s.mutate_prefs(cx, |p| p.hide_page_number = !p.hide_page_number);
+            });
+        });
+
+        let st_toast = self.store.clone();
+        let toast_row = prefs_toggle_row(
+            "pref-ch-toast",
+            "Show chapter change popup",
+            "Briefly show the chapter title when transitioning between chapters.",
+            cfg.chapter_change_toast,
+            false,
+            false,
+            true,
+        )
+        .on_click(move |_, _, cx| {
+            st_toast.update(cx, |s, cx| {
+                s.mutate_prefs(cx, |p| p.chapter_change_toast = !p.chapter_change_toast);
+            });
+        });
+
+        let st_inv = self.store.clone();
+        let inv_row = prefs_toggle_row(
+            "pref-invert-nav",
+            "Invert navigation controls",
+            "Swap left/right and up/down keyboard page-turn directions.",
+            cfg.invert_nav_keys,
+            false,
+            false,
+            false,
+        )
+        .on_click(move |_, _, cx| {
+            st_inv.update(cx, |s, cx| {
+                s.mutate_prefs(cx, |p| p.invert_nav_keys = !p.invert_nav_keys);
+            });
+        });
+
+        let st_fs = self.store.clone();
+        let fs_row = prefs_toggle_row(
+            "pref-fullscreen",
+            "Fullscreen mode",
+            "Enter fullscreen automatically when opening a chapter (press F to toggle).",
+            cfg.auto_fullscreen,
+            false,
+            false,
+            true,
+        )
+        .on_click(move |_, _, cx| {
+            st_fs.update(cx, |s, cx| {
+                s.mutate_prefs(cx, |p| p.auto_fullscreen = !p.auto_fullscreen);
+            });
+        });
+
+        let preload = cfg.preload_pages.unwrap_or(6);
+        let preload_presets: [(u8, &'static str); 4] = [
+            (0, "Off"),
+            (2, "Low (2)"),
+            (6, "Normal (6)"),
+            (10, "High (10)"),
+        ];
+        let preload_chips = preload_presets.map(|(n, label)| {
+            let st = self.store.clone();
+            chip_button(("preload", n as usize), label, preload == n).on_click(move |_, _, cx| {
+                st.update(cx, |s, cx| s.mutate_prefs(cx, |p| p.preload_pages = Some(n)));
+            })
+        });
+        let preload_row = setting_row(
+            "Content preloading",
+            "Number of upcoming pages fetched ahead in the background while reading.".into(),
+            div().children(preload_chips),
+        )
+        .border_b_0();
+
+        div()
+            .child(section_card(
+                "Pages",
+                vec![
+                    mode_row.into_any_element(),
+                    detect_row.into_any_element(),
+                    gaps_row.into_any_element(),
+                    nums_row.into_any_element(),
+                    toast_row.into_any_element(),
+                ],
+            ))
+            .child(section_card(
+                "Controls & Screen",
+                vec![inv_row.into_any_element(), fs_row.into_any_element()],
+            ))
+            .child(section_card("Performance", vec![preload_row.into_any_element()]))
+            .into_any_element()
+    }
+
+    fn render_downloads_pane(&self, cx: &mut Context<Self>) -> AnyElement {
+        let (auto_dl, auto_clear_read, dl_slowdown, has_custom_dir, dl_format) = {
+            let p = self.store.read(cx).prefs();
+            (
+                p.auto_download,
+                p.auto_clear_read_downloads,
+                p.download_slowdown,
+                !p.download_dir.is_empty(),
+                p.download_format,
+            )
+        };
+        let dl_folder = crate::downloads::dir()
+            .map(|d| d.display().to_string())
+            .unwrap_or_default();
+
+        let st_auto = self.store.clone();
+        let dl_auto_row = prefs_toggle_row(
+            "pref-auto-dl",
+            "Download new chapters",
+            format!("Automatically save newly released chapters to {dl_folder}"),
+            auto_dl,
+            false,
+            false,
+            false,
+        )
+        .on_click(move |_, _, cx| {
+            st_auto.update(cx, |s, cx| {
+                s.mutate_prefs(cx, |p| p.auto_download = !p.auto_download);
+            });
+        });
+
+        let format_btn =
+            |id: &'static str, label: &'static str, fmt: crate::downloads::ArchiveFormat| {
+                let store = self.store.clone();
+                chip_button(id, label, dl_format == fmt).on_click(move |_, _, cx| {
+                    update_download_prefs(&store, cx, |p| p.download_format = fmt);
+                })
+            };
+
+        let location_row = setting_row(
+            "Manga save location",
+            format!("{dl_folder}. Existing downloaded chapters stay where they are."),
+            div()
+                .child(
+                    chip_button("folder-change", "Change", false)
+                        .on_click(cx.listener(|this, _, _, cx| this.choose_download_folder(cx))),
+                )
+                .children(has_custom_dir.then(|| {
+                    let store = self.store.clone();
+                    chip_button("folder-reset", "Default", false).on_click(move |_, _, cx| {
+                        update_download_prefs(&store, cx, |p| p.download_dir.clear());
+                    })
+                })),
+        )
+        .border_t_1();
+
+        let format_row = setting_row(
+            "Preferred download format",
+            "Folder of images for fast direct reads, or CBZ for a single portable archive per chapter.".into(),
+            div()
+                .child(format_btn(
+                    "format-pages",
+                    "Image folder",
+                    crate::downloads::ArchiveFormat::Pages,
+                ))
+                .child(format_btn(
+                    "format-cbz",
+                    "CBZ archive",
+                    crate::downloads::ArchiveFormat::Cbz,
+                )),
+        )
+        .border_b_0();
+
+        let st_clear = self.store.clone();
+        let clear_read_row = prefs_toggle_row(
+            "pref-clear-read",
+            "Delete read chapters automatically",
+            "Remove locally downloaded chapters once marked read to save disk space.",
+            auto_clear_read,
+            false,
+            false,
+            true,
+        )
+        .on_click(move |_, _, cx| {
+            st_clear.update(cx, |s, cx| {
+                s.mutate_prefs(cx, |p| {
+                    p.auto_clear_read_downloads = !p.auto_clear_read_downloads;
+                });
+            });
+        });
+
+        let st_slow = self.store.clone();
+        let slowdown_row = prefs_toggle_row(
+            "pref-dl-slowdown",
+            "Download slowdown",
+            "Helps avoid blocking your IP address by pacing chapter page requests.",
+            dl_slowdown,
+            false,
+            false,
+            true,
+        )
+        .on_click(move |_, _, cx| {
+            st_slow.update(cx, |s, cx| {
+                s.mutate_prefs(cx, |p| p.download_slowdown = !p.download_slowdown);
+            });
+        });
+
+        let rebuild_row = setting_row(
+            "Rebuild Downloads Index",
+            "Rescan the local download folder and refresh saved offline chapters.".into(),
+            div().child(
+                chip_button(
+                    "dl-rebuild-idx",
+                    if self.downloads_rebuilt {
+                        "Rebuilt"
+                    } else {
+                        "Rebuild"
+                    },
+                    false,
+                )
+                .on_click(cx.listener(|this, _, _, cx| {
+                    let prefs = this.store.read(cx).prefs();
+                    crate::downloads::apply(&prefs.download_dir, prefs.download_format);
+                    this.downloads_rebuilt = true;
+                    cx.notify();
+                })),
+            ),
+        )
+        .border_t_1()
+        .border_b_0();
+
+        div()
+            .child(section_card(
+                "Downloads",
+                vec![
+                    dl_auto_row.into_any_element(),
+                    location_row.into_any_element(),
+                    format_row.into_any_element(),
+                    clear_read_row.into_any_element(),
+                    slowdown_row.into_any_element(),
+                    rebuild_row.into_any_element(),
+                ],
+            ))
+            .into_any_element()
+    }
+
+    fn render_privacy_pane(&self, cx: &mut Context<Self>) -> AnyElement {
+        let (nsfw, discord_skip_nsfw, incognito_nsfw) = {
+            let p = self.store.read(cx).prefs();
+            (p.nsfw, !p.discord_allow_nsfw, p.incognito_nsfw)
+        };
+        let toggle_nsfw = |id: &'static str,
+                           title: &'static str,
+                           note: &'static str,
+                           on: bool,
+                           locked: bool,
+                           nested: bool,
+                           top_div: bool,
+                           flip: fn(&mut NsfwFilter)| {
+            let store = self.store.clone();
+            let row = prefs_toggle_row(id, title, note, on, locked, nested, top_div);
+            if locked {
+                row
+            } else {
+                row.on_click(move |_, _, cx| {
+                    store.update(cx, |s, cx| s.mutate_prefs(cx, |p| flip(&mut p.nsfw)));
+                })
+            }
+        };
+
+        let area_toggles: [(&'static str, &'static str, &'static str, ContentArea, fn(&mut NsfwFilter)); 6] = [
+            ("nsfw-home", "Home & Library", "Saved titles and reading library", ContentArea::LibraryView, |n| n.library = !n.library),
+            ("nsfw-feed", "Feed", "New chapter updates", ContentArea::Updates, |n| n.updates = !n.updates),
+            ("nsfw-explore", "Explore", "Catalog recommendations and charts", ContentArea::Explore, |n| n.explore = !n.explore),
+            ("nsfw-history", "Reading history", "Recent reading strips on Home", ContentArea::ReadingLog, |n| n.history = !n.history),
+            ("nsfw-sources", "Sources", "Sidebar, Browse, search, and palette", ContentArea::Sources, |n| n.sources = !n.sources),
+            ("nsfw-extensions", "Installed extensions", "Hide 18+ extensions from the hub", ContentArea::Extensions, |n| n.extensions = !n.extensions),
+        ];
+
+        let st_incog = self.store.clone();
+        let incognito_row = prefs_toggle_row(
+            "nsfw-incognito",
+            "Incognito mode for NSFW manga",
+            "Do not record reading history when opening 18+ titles.",
+            incognito_nsfw,
+            false,
+            false,
+            true,
+        )
+        .on_click(move |_, _, cx| {
+            st_incog.update(cx, |s, cx| {
+                s.mutate_prefs(cx, |p| p.incognito_nsfw = !p.incognito_nsfw);
+            });
+        });
+
+        let store_for_discord_nsfw = self.store.clone();
+        let discord_nsfw_row = prefs_toggle_row(
+            "nsfw-discord",
+            "Hide NSFW from Discord",
+            "Do not broadcast adult titles to Discord Rich Presence.",
+            discord_skip_nsfw,
+            false,
+            false,
+            true,
+        )
+        .on_click(move |_, _, cx| {
+            store_for_discord_nsfw.update(cx, |s, cx| {
+                s.mutate_prefs(cx, |p| p.discord_allow_nsfw = !p.discord_allow_nsfw);
+            });
+        });
+
+        let nsfw_block = div()
+            .w_full()
+            .flex()
+            .flex_col()
+            .child(toggle_nsfw(
+                "nsfw-all",
+                "Disable NSFW",
+                "Hide all 18+ sources and adult titles across every section below.",
+                nsfw.all,
+                false,
+                false,
+                false,
+                |n| n.all = !n.all,
+            ))
+            .child(incognito_row)
+            .child(
+                div()
+                    .mt(u(6.0))
+                    .mb(u(6.0))
+                    .ml(u(10.0))
+                    .pl(u(16.0))
+                    .border_l_1()
+                    .border_color(crate::rgb(CLR_RULE))
+                    .flex()
+                    .flex_col()
+                    .children(area_toggles.into_iter().enumerate().map(|(i, (id, title, note, area, flip))| {
+                        toggle_nsfw(id, title, note, nsfw.get(area), nsfw.all, true, i > 0, flip)
+                    })),
+            )
+            .child(toggle_nsfw(
+                "nsfw-mixed",
+                "Filter mixed-content sources",
+                "Multi-source bundles mixing 18+ and general feeds (e.g. MangaDex) are filtered together.",
+                nsfw.mixed,
+                false,
+                false,
+                true,
+                |n| n.mixed = !n.mixed,
+            ))
+            .child(discord_nsfw_row);
+
+        let nsfw_note = div()
+            .pt(u(10.0))
+            .text_size(u(12.0))
+            .text_color(crate::rgb(CLR_MUTED))
+            .child("Uses repository-supplied content flags; unflagged sources remain visible.");
+
+        let mut cards = vec![
+            section_card(
+                "Adult Content",
+                vec![
+                    nsfw_block.into_any_element(),
+                    nsfw_note.into_any_element(),
+                ],
+            )
+            .into_any_element(),
+        ];
+
+        if crate::update::current().is_some() {
+            let store_read = self.store.read(cx);
+            let check_on = !store_read.prefs().updates_off;
+            let (found, note) = (store_read.update.clone(), store_read.update_note);
+            let current_ver = crate::update::current()
+                .map(|v| v.to_string())
+                .unwrap_or_default();
+
+            let status = match &found {
+                Some(upd) => format!("Kuroha {} is available", upd.version),
+                None if note.is_empty() => format!("Kuroha {current_ver} — up to date"),
+                None => note.to_string(),
+            };
+
+            let st_upd = self.store.clone();
+            let upd_toggle = prefs_toggle_row(
+                "pref-updates",
+                "Check for updates",
+                "Look for a new Kuroha release on startup (at most once a day).",
+                check_on,
+                false,
+                false,
+                false,
+            )
+            .on_click(move |_, _, cx| {
+                st_upd.update(cx, |s, cx| {
+                    s.mutate_prefs(cx, |p| p.updates_off = !p.updates_off);
+                });
+            });
+
+            let store_chk = self.store.clone();
+            let upd_status_row = div()
+                .w_full()
+                .pt(u(12.0))
+                .border_t_1()
+                .border_color(crate::rgb(CLR_RULE))
+                .flex()
+                .items_center()
+                .gap_4()
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .font_family(fonts::mono())
+                        .text_size(u(12.5))
+                        .text_color(crate::rgb(CLR_MUTED))
+                        .child(status),
+                )
+                .child(
+                    div()
+                        .flex_none()
+                        .flex()
+                        .gap(u(8.0))
+                        .children(found.map(|u| {
+                            chip_button("update-download", "Download", true)
+                                .on_click(move |_, _, cx| cx.open_url(&u.url))
+                        }))
+                        .child(
+                            chip_button("update-check", "Check now", false).on_click(
+                                move |_, _, cx| crate::update::check(store_chk.clone(), true, cx),
+                            ),
+                        ),
+                );
+
+            cards.push(
+                section_card(
+                    "App Updates",
+                    vec![
+                        upd_toggle.into_any_element(),
+                        upd_status_row.into_any_element(),
+                    ],
+                )
+                .into_any_element(),
+            );
+        }
+
+        div().children(cards).into_any_element()
+    }
+
+    fn render_storage_network_pane(&self, cx: &mut Context<Self>) -> AnyElement {
+        let cover_row = setting_row(
+            "Thumbnail cache",
+            "Cover thumbnails are cached for a week so sources aren’t re-queried. Clear to re-fetch covers.".into(),
+            div().child(
+                chip_button(
+                    "covers-clear",
+                    if self.covers_cleared { "Cleared" } else { "Clear" },
+                    false,
+                )
+                .on_click(cx.listener(|this, _, _, cx| {
+                    crate::covers::clear_cache();
+                    this.covers_cleared = true;
+                    cx.notify();
+                })),
+            ),
+        );
+
+        let active_cap = self.store.read(cx).page_cache_limit_mb();
+        let cap_buttons = crate::page_cache::CACHE_PRESETS_MB.map(|mb| {
+            let label = if mb >= 1024 {
+                format!("{} GB", mb / 1024)
+            } else {
+                format!("{mb} MB")
+            };
+            let store = self.store.clone();
+            chip_button(("page-cap", mb as usize), "", mb == active_cap)
+                .child(label)
+                .on_click(move |_, _, cx| store.update(cx, |s, cx| s.save_page_cache_mb(mb, cx)))
+        });
+
+        let page_row = setting_row(
+            "Page cache",
+            "Decoded reader pages are cached on disk up to this limit.".into(),
+            div().children(cap_buttons).child(
+                chip_button(
+                    "pages-clear",
+                    if self.pages_cleared { "Cleared" } else { "Clear" },
+                    false,
+                )
+                .on_click(cx.listener(|this, _, _, cx| {
+                    crate::page_cache::clear();
+                    this.pages_cleared = true;
+                    cx.notify();
+                })),
+            ),
+        );
+
+        let http_cache_row = setting_row(
+            "Clear network cache",
+            "Cached HTTP responses stored by the extension bridge.".into(),
+            div().child(
+                chip_button(
+                    "http-cache-clear",
+                    if self.http_cache_cleared { "Cleared" } else { "Clear" },
+                    false,
+                )
+                .on_click(cx.listener(|this, _, _, cx| {
+                    let net_cache = crate::resolve_data_dir().join("host/cache/network");
+                    let _ = std::fs::remove_dir_all(&net_cache);
+                    this.http_cache_cleared = true;
+                    cx.notify();
+                })),
+            ),
+        );
+
+        let cookies_row = setting_row(
+            "Cookies & site sessions",
+            "Clear stored source cookies and user-agent overrides. Active source logins will be reset.".into(),
+            div().child(
+                chip_button(
+                    "cookies-clear",
+                    if self.cookies_cleared { "Cleared" } else { "Clear" },
+                    false,
+                )
+                .on_click(cx.listener(|this, _, _, cx| {
+                    let files_dir = crate::resolve_data_dir().join("host/files");
+                    let _ = std::fs::remove_file(files_dir.join("cookies.txt"));
+                    let _ = std::fs::remove_file(files_dir.join("useragents.txt"));
+                    this.cookies_cleared = true;
+                    cx.notify();
+                })),
+            ),
+        )
+        .border_b_0();
+
+        let solver_row = div()
+            .w_full()
+            .py(u(10.0))
+            .flex()
+            .items_center()
+            .gap_4()
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .flex()
+                    .flex_col()
+                    .gap(u(4.0))
+                    .child(
+                        div()
+                            .text_size(u(14.0))
+                            .font_weight(FontWeight::MEDIUM)
+                            .child("Challenge solver"),
+                    )
+                    .child(
+                        div()
+                            .text_size(u(12.5))
+                            .text_color(crate::rgb(CLR_MUTED))
+                            .child("Optional FlareSolverr or Byparr address used before opening the browser view."),
+                    ),
+            )
+            .child(div().flex_none().w(u(280.0)).child(self.solver_input.clone()));
+
+        let chosen_mb = self.store.read(cx).prefs().host_heap_mb;
+        let auto_mb = crate::host::detect_heap_mb();
+        let effective_mb = chosen_mb.unwrap_or(auto_mb);
+        let needs_restart = crate::host::ACTIVE_HEAP_MB
+            .get()
+            .is_some_and(|m| *m != effective_mb);
+
+        let heap_btn = |id: (&'static str, usize), label: String, val: Option<u32>| {
+            let store = self.store.clone();
+            chip_button(id, "", chosen_mb == val)
+                .child(label)
+                .on_click(move |_, _, cx| {
+                    store.update(cx, |s, cx| s.mutate_prefs(cx, |p| p.host_heap_mb = val));
+                })
+        };
+
+        let heap_chips: Vec<_> =
+            std::iter::once(heap_btn(("heap", 0), format!("Auto · {auto_mb} MB"), None))
+                .chain(
+                    crate::host::HEAP_PRESETS_MB
+                        .map(|mb| heap_btn(("heap", mb as usize), format!("{mb} MB"), Some(mb))),
+                )
+                .collect();
+
+        let heap_row = div()
+            .w_full()
+            .pt(u(14.0))
+            .border_t_1()
+            .border_color(crate::rgb(CLR_RULE))
+            .flex()
+            .items_center()
+            .gap_4()
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .flex()
+                    .flex_col()
+                    .gap(u(4.0))
+                    .child(
+                        div()
+                            .text_size(u(14.0))
+                            .font_weight(FontWeight::MEDIUM)
+                            .child("Extension memory"),
+                    )
+                    .child(
+                        div()
+                            .text_size(u(12.5))
+                            .text_color(crate::rgb(CLR_MUTED))
+                            .child("Memory limit allocated to extension workers."),
+                    )
+                    .when(needs_restart, |d| {
+                        d.child(
+                            div()
+                                .text_size(u(13.0))
+                                .text_color(crate::rgb(CLR_ACCENT_FG))
+                                .child("Restart Kuroha to apply"),
+                        )
+                    }),
+            )
+            .child(div().flex_none().flex().gap(u(6.0)).children(heap_chips));
+
+        div()
+            .child(section_card(
+                "Storage & Data Cleanup",
+                vec![
+                    cover_row.into_any_element(),
+                    page_row.into_any_element(),
+                    http_cache_row.into_any_element(),
+                    cookies_row.into_any_element(),
+                ],
+            ))
+            .child(section_card(
+                "Network & Runtime",
+                vec![solver_row.into_any_element(), heap_row.into_any_element()],
+            ))
+            .into_any_element()
+    }
+
+    fn render_sync_pane(&self, cx: &mut Context<Self>) -> AnyElement {
+        let tracker_rows = crate::track::ALL_SERVICES
+            .into_iter()
+            .filter(|t| crate::track::is_configured(*t))
+            .map(|tracker| {
+                let username = self.store.read(cx).login(tracker).map(|l| l.user.clone());
+                let busy = self.pending_tracker == Some(tracker);
+                let status = match &username {
+                    Some(name) => format!("Connected: {name}"),
+                    None if busy && crate::track::requires_password_auth(tracker) => "Signing in…".into(),
+                    None if busy => "Awaiting browser callback…".into(),
+                    None => "Disconnected".into(),
+                };
+
+                let auth_btn = match username {
+                    Some(_) => chip_button(("tracker-out", tracker as usize), "Sign out", false)
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.store.update(cx, |s, cx| s.store_tracker_login(tracker, None, cx));
+                        })),
+                    None => chip_button(("tracker-in", tracker as usize), "Sign in", true)
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            if crate::track::requires_password_auth(tracker) {
+                                this.password_tracker = Some(tracker);
+                                this.tracker_msg.clear();
+                                let hint = if tracker == crate::track::SVC_KITSU {
+                                    "Email"
+                                } else {
+                                    "Username"
+                                };
+                                this.user_input.update(cx, |i, cx| {
+                                    i.placeholder = hint.into();
+                                    i.focus(window, cx);
+                                });
+                                cx.notify();
+                            } else {
+                                this.start_oauth_login(tracker, cx);
+                            }
+                        })),
+                };
+
+                let login_form = (self.password_tracker == Some(tracker) && username.is_none())
+                    .then(|| {
+                        div()
+                            .pb(u(12.0))
+                            .flex()
+                            .items_center()
+                            .gap(u(10.0))
+                            .child(div().flex_1().min_w_0().child(self.user_input.clone()))
+                            .child(div().flex_1().min_w_0().child(self.pass_input.clone()))
+                            .child(
+                                chip_button("tracker-submit", "Sign in", true)
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.submit_password_login(cx);
+                                    })),
+                            )
+                            .child(
+                                chip_button("tracker-cancel", "Cancel", false).on_click(
+                                    cx.listener(|this, _, _, cx| {
+                                        this.password_tracker = None;
+                                        cx.notify();
+                                    }),
+                                ),
+                            )
+                    });
+
+                div()
+                    .border_b_1()
+                    .border_color(crate::rgb(CLR_RULE))
+                    .child(
+                        div()
+                            .py(u(12.0))
+                            .flex()
+                            .items_center()
+                            .gap_4()
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .text_size(u(14.0))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .child(crate::track::service_label(tracker)),
+                            )
+                            .child(
+                                div()
+                                    .font_family(fonts::mono())
+                                    .text_size(u(12.0))
+                                    .text_color(crate::rgb(CLR_FAINT))
+                                    .child(status),
+                            )
+                            .child(auth_btn),
+                    )
+                    .children(login_form)
+            });
+
+        let tracking_card_body = div()
+            .w_full()
+            .border_t_1()
+            .border_color(crate::rgb(CLR_RULE))
+            .children(tracker_rows)
+            .when(!self.tracker_msg.is_empty(), |d| {
+                d.child(
+                    div()
+                        .pt(u(10.0))
+                        .text_size(u(13.0))
+                        .text_color(crate::rgb(CLR_ACCENT_FG))
+                        .child(self.tracker_msg.clone()),
+                )
+            })
+            .child(
+                div()
+                    .pt(u(10.0))
+                    .text_size(u(12.5))
+                    .text_color(crate::rgb(CLR_MUTED))
+                    .child("Link a series from its page under Tracking. Chapters you read in Kuroha then count on your list there."),
+            );
+
+        let (sync_label, sync_err) = match &self.store.read(cx).sync_status {
+            SyncState::Idle => (
+                if self.store.read(cx).sync_account().key.is_empty() {
+                    "Not set up".to_string()
+                } else {
+                    "Not synced yet".to_string()
+                },
+                false,
+            ),
+            SyncState::Syncing => ("Syncing…".to_string(), false),
+            SyncState::Done(at) => (
+                format!("Synced {}", crate::store::ago(*at, crate::store::epoch_ms())),
+                false,
+            ),
+            SyncState::Failed(err) => (err.clone(), true),
+        };
+
+        let sync_body = div()
+            .w_full()
+            .py(u(14.0))
+            .border_t_1()
+            .border_b_1()
+            .border_color(crate::rgb(CLR_RULE))
+            .flex()
+            .flex_col()
+            .gap(u(10.0))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_4()
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .flex()
+                            .flex_col()
+                            .gap(u(4.0))
+                            .child(
+                                div()
+                                    .text_size(u(14.0))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .child("Cloud Sync"),
+                            )
+                            .child(
+                                div()
+                                    .text_size(u(12.5))
+                                    .text_color(crate::rgb(CLR_MUTED))
+                                    .child("Syncs library, shelves, and reading progress with your self-hosted sync server."),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .flex_none()
+                            .max_w(u(320.0))
+                            .truncate()
+                            .font_family(fonts::mono())
+                            .text_size(u(12.0))
+                            .text_color(crate::rgb(if sync_err { CLR_ACCENT_FG } else { CLR_FAINT }))
+                            .child(sync_label),
+                    ),
+            )
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(u(10.0))
+                    .child(div().flex_1().min_w_0().child(self.sync_host.clone()))
+                    .child(div().w(u(300.0)).child(self.sync_key.clone()))
+                    .child(
+                        chip_button("sync-now", "Sync now", true)
+                            .on_click(cx.listener(|this, _, _, cx| this.trigger_sync(cx))),
+                    ),
+            );
+
+        let rpc_on = self.store.read(cx).prefs().discord_rpc;
+        let st_rpc = self.store.clone();
+        let discord_toggle_row = prefs_toggle_row(
+            "pref-discord-rpc",
+            "Show what I’m reading on Discord",
+            "Broadcast current manga title and chapter via Discord Rich Presence.",
+            rpc_on,
+            false,
+            false,
+            false,
+        )
+        .on_click(move |_, _, cx| {
+            let next = !rpc_on;
+            st_rpc.update(cx, |s, cx| s.mutate_prefs(cx, |p| p.discord_rpc = next));
+            if !next {
+                let _ = crate::discord::clear();
+            }
+        });
+
+        let discord_app_row = div()
+            .w_full()
+            .py(u(12.0))
+            .border_b_1()
+            .border_color(crate::rgb(CLR_RULE))
+            .flex()
+            .items_center()
+            .gap_4()
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .flex()
+                    .flex_col()
+                    .gap(u(4.0))
+                    .child(
+                        div()
+                            .text_size(u(14.0))
+                            .font_weight(FontWeight::MEDIUM)
+                            .child("Discord Application ID"),
+                    )
+                    .child(
+                        div()
+                            .text_size(u(12.5))
+                            .text_color(crate::rgb(CLR_MUTED))
+                            .child("Application ID used to connect to the local Discord IPC socket."),
+                    ),
+            )
+            .child(div().flex_none().w(u(280.0)).child(self.discord_app_input.clone()));
+
+        div()
+            .child(section_card("Tracking", vec![tracking_card_body.into_any_element()]))
+            .child(section_card(
+                "Discord",
+                vec![
+                    discord_toggle_row.into_any_element(),
+                    discord_app_row.into_any_element(),
+                ],
+            ))
+            .child(section_card("Sync", vec![sync_body.into_any_element()]))
+            .into_any_element()
+    }
+
+    fn render_backups_pane(&self, cx: &mut Context<Self>) -> AnyElement {
+        let backup_body = div()
+            .w_full()
+            .py(u(14.0))
+            .border_t_1()
+            .border_b_1()
+            .border_color(crate::rgb(CLR_RULE))
+            .flex()
+            .items_center()
+            .gap_4()
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .flex()
+                    .flex_col()
+                    .gap(u(4.0))
+                    .child(
+                        div()
+                            .text_size(u(14.0))
+                            .font_weight(FontWeight::MEDIUM)
+                            .child("Backup & restore"),
+                    )
+                    .child(
+                        div()
+                            .text_size(u(12.5))
+                            .text_color(crate::rgb(CLR_MUTED))
+                            .child("Create or restore a .tachibk snapshot of your library, shelves, reading progress, and trackers."),
+                    )
+                    .when(!self.backup_msg.is_empty(), |d| {
+                        d.child(
+                            div()
+                                .text_size(u(13.0))
+                                .text_color(crate::rgb(CLR_ACCENT_FG))
+                                .child(self.backup_msg.clone()),
+                        )
+                    }),
+            )
+            .child(
+                div()
+                    .flex_none()
+                    .flex()
+                    .gap(u(6.0))
+                    .child(
+                        chip_button("backup-export", "Create backup", false)
+                            .on_click(cx.listener(|this, _, _, cx| this.write_backup_archive(cx))),
+                    )
+                    .child(
+                        chip_button("backup-import", "Restore", false)
+                            .on_click(cx.listener(|this, _, _, cx| this.load_backup_archive(cx))),
+                    ),
+            );
+
+        let dismissed_count = self.store.read(cx).prefs().dismissed_explore.len();
+        let explore_row = setting_row(
+            "Dismissed Explore titles",
+            format!("{dismissed_count} title(s) marked Not Interested in Explore. Reset to show them again."),
+            div().child(
+                chip_button(
+                    "explore-reset",
+                    if self.explore_reset { "Reset" } else { "Clear list" },
+                    false,
+                )
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.store.update(cx, |s, cx| {
+                        s.mutate_prefs(cx, |p| p.dismissed_explore.clear());
+                    });
+                    this.explore_reset = true;
+                    cx.notify();
+                })),
+            ),
+        )
+        .border_t_1();
+
+        div()
+            .child(section_card("Backup & Restore", vec![backup_body.into_any_element()]))
+            .child(section_card("Explore Data", vec![explore_row.into_any_element()]))
+            .into_any_element()
+    }
+
+}
+
+impl Render for PreferencesView {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let nav_rail = div()
+            .w(u(crate::SUB_RAIL_W))
+            .flex_none()
+            .flex()
+            .flex_col()
+            .gap(u(4.0))
+            .children(SettingsTab::ALL.into_iter().map(|(tab, icon, label)| {
+                let idx = tab as usize;
+                let active = idx == self.active_tab;
+                div()
+                    .id(("settings-tab", idx))
+                    .relative()
+                    .h(u(40.0))
+                    .px(u(12.0))
+                    .rounded(u(crate::R_MD))
+                    .flex()
+                    .items_center()
+                    .gap(u(11.0))
+                    .text_color(crate::rgb(if active { CLR_TEXT } else { CLR_MUTED }))
+                    .when(active, |d| {
+                        d.bg(crate::rgb(CLR_HOVER))
+                            .font_weight(FontWeight::MEDIUM)
+                            .child(
+                                div()
+                                    .absolute()
+                                    .left_0()
+                                    .top(u(8.0))
+                                    .bottom(u(8.0))
+                                    .w(u(2.5))
+                                    .rounded_r(u(1.0))
+                                    .bg(crate::rgb(CLR_ACCENT)),
+                            )
+                    })
+                    .hover(|d| d.bg(crate::rgb(CLR_HOVER)).text_color(crate::rgb(CLR_TEXT)))
+                    .cursor_pointer()
+                    .child(
+                        gpui::svg()
+                            .path(icon)
+                            .flex_none()
+                            .size(u(17.0))
+                            .text_color(crate::rgb(if active { CLR_TEXT } else { CLR_MUTED })),
+                    )
+                    .child(div().font_family(fonts::sans()).text_size(u(14.5)).child(label))
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.active_tab = idx;
+                        cx.notify();
+                    }))
+                    .into_any_element()
+            }));
+
+        let pane = match self.active_tab {
+            0 => self.render_appearance_pane(cx),
+            1 => self.render_reading_pane(cx),
+            2 => self.render_downloads_pane(cx),
+            3 => self.render_storage_network_pane(cx),
+            4 => self.render_sync_pane(cx),
+            5 => self.render_backups_pane(cx),
+            _ => self.render_privacy_pane(cx),
+        };
+
+        crate::fixed_frame()
+            .child(crate::screen_banner(
+                "Settings",
+                "Appearance, reader, downloads, storage, sync, backups and privacy",
+                Vec::new(),
+            ))
+            .child(
+                div()
+                    .flex()
+                    .flex_1()
+                    .min_w_0()
+                    .min_h_0()
+                    .gap(u(crate::SUB_RAIL_GAP))
+                    .child(nav_rail)
+                    .child(
+                        div()
+                            .id("settings-pane-scroll")
+                            .flex_1()
+                            .min_w_0()
+                            .min_h_0()
+                            .overflow_y_scroll()
+                            .pb(u(crate::PAGE_BOTTOM))
+                            .child(
+                                div()
+                                    .w_full()
+                                    .child(pane)
+                                    .with_animation(
+                                        ("prefs-pane", self.active_tab),
+                                        crate::fast_anim(),
+                                        |d, t| d.pt(u(14.0 * (1.0 - t))).opacity(0.35 + 0.65 * t),
+                                    ),
+                            ),
+                    ),
+            )
+    }
+}
+
+fn section_card(title: &'static str, rows: Vec<AnyElement>) -> gpui::Div {
+    div()
+        .w_full()
+        .mb(u(14.0))
+        .rounded(u(crate::R_LG))
+        .bg(crate::rgb(CLR_SURFACE))
+        .p(u(18.0))
+        .child(
+            div()
+                .mb(u(8.0))
+                .pb(u(8.0))
+                .border_b_1()
+                .border_color(crate::rgb(CLR_RULE))
+                .font_family(fonts::mono())
+                .text_size(u(10.5))
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(crate::rgb(CLR_ACCENT_FG))
+                .child(title),
+        )
+        .children(rows)
+}
+
+fn setting_row(title: &'static str, note: String, controls: gpui::Div) -> gpui::Div {
+    div()
+        .w_full()
+        .py(u(14.0))
+        .border_b_1()
+        .border_color(crate::rgb(CLR_RULE))
+        .flex()
+        .items_center()
+        .gap_4()
+        .child(
+            div()
+                .flex_1()
+                .min_w_0()
+                .flex()
+                .flex_col()
+                .gap(u(4.0))
+                .child(
+                    div()
+                        .text_size(u(14.0))
+                        .font_weight(FontWeight::MEDIUM)
+                        .child(title),
+                )
+                .child(
+                    div()
+                        .text_size(u(12.5))
+                        .text_color(crate::rgb(CLR_MUTED))
+                        .child(note),
+                ),
+        )
+        .child(controls.flex_none().flex().gap(u(6.0)))
+}
+
+fn update_download_prefs(store: &Entity<LibraryStore>, cx: &mut App, f: impl FnOnce(&mut AppPrefs)) {
+    store.update(cx, |s, cx| s.mutate_prefs(cx, f));
+    let prefs = store.read(cx).prefs();
+    crate::downloads::apply(&prefs.download_dir, prefs.download_format);
+}
+
+fn prefs_toggle_row(
+    id: impl Into<gpui::ElementId>,
+    title: impl Into<SharedString>,
+    note: impl Into<SharedString>,
+    on: bool,
+    locked: bool,
+    compact: bool,
+    top_divider: bool,
+) -> gpui::Stateful<gpui::Div> {
+    let label: SharedString = title.into();
+    let knob_key = label.clone();
+    let sub: SharedString = note.into();
+    div()
+        .id(id)
+        .w_full()
+        .py(u(if compact { 10.0 } else { 14.0 }))
+        .when(top_divider, |d| {
+            d.border_t_1().border_color(crate::rgb(CLR_RULE))
+        })
+        .flex()
+        .items_center()
+        .justify_between()
+        .gap(u(16.0))
+        .when(locked, |d| d.opacity(0.45))
+        .when(!locked, |d| d.cursor_pointer())
+        .child(
+            div()
+                .flex_1()
+                .min_w_0()
+                .flex()
+                .flex_col()
+                .gap(u(2.0))
+                .child(
+                    div()
+                        .text_size(u(if compact { 13.0 } else { 14.0 }))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(crate::rgb(CLR_TEXT))
+                        .child(label),
+                )
+                .when(!sub.is_empty(), |d| {
+                    d.child(
+                        div()
+                            .text_size(u(if compact { 11.5 } else { 12.5 }))
+                            .text_color(crate::rgb(CLR_MUTED))
+                            .child(sub),
+                    )
+                }),
+        )
+        .child(
+            div()
+                .flex_none()
+                .relative()
+                .w(u(42.0))
+                .h(u(24.0))
+                .rounded_full()
+                .border_1()
+                .border_color(crate::rgb(if on { CLR_ACCENT } else { CLR_LINE }))
+                .bg(crate::rgb(if on { CLR_ACCENT } else { CLR_BG }))
+                .child(
+                    div()
+                        .absolute()
+                        .rounded_full()
+                        .bg(crate::rgb(if on { CLR_BG } else { CLR_MUTED }))
+                        .with_animation(
+                            SharedString::from(format!("pv-knob-{knob_key}-{on}")),
+                            crate::toggle_anim(),
+                            move |el, t| {
+                                let p = if on { t } else { 1.0 - t };
+                                el.top(u(4.0 - 1.0 * p))
+                                    .left(u(4.0 + 17.0 * p))
+                                    .size(u(14.0 + 2.0 * p))
+                            },
+                        ),
+                ),
+        )
+}

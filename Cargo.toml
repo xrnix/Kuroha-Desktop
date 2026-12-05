@@ -1,0 +1,9 @@
+[workspace]
+resolver = "2"
+members = ["desktop", "crates/kuroha-media"]
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+strip = true
+panic = "abort"

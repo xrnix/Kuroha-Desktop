@@ -1,0 +1,237 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "Release version (without leading v, e.g. 0.8.0)"
+        required: true
+        default: "0.8.0"
+
+permissions:
+  contents: write
+
+env:
+  CARGO_TERM_COLOR: always
+  JLINK_MODULES: "java.base,java.logging,java.net.http,java.xml,java.desktop,java.naming,java.sql,jdk.crypto.ec,jdk.unsupported"
+
+jobs:
+  build-linux:
+    name: Linux (Flatpak + Tarball)
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Determine version
+        id: ver
+        run: |
+          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
+            echo "version=${{ github.event.inputs.version }}" >> "$GITHUB_OUTPUT"
+          else
+            echo "version=${GITHUB_REF_NAME#v}" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Install Linux dependencies & Flatpak tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            pkg-config libgtk-3-dev libwebkit2gtk-4.1-dev libxkbcommon-dev \
+            libxkbcommon-x11-dev libvulkan-dev libxcb1-dev libxcb-render0-dev \
+            libxcb-shape0-dev libxcb-xfixes0-dev libwayland-dev libasound2-dev \
+            libsecret-1-dev libfontconfig1-dev libssl-dev elfutils nasm
+          sudo apt-get install -y flatpak flatpak-builder appstream librsvg2-common
+
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "21"
+
+      - name: Build JVM bridge & trimmed JRE
+        run: |
+          chmod +x jvm-bridge/gradlew
+          (cd jvm-bridge && ./gradlew installDist --no-daemon)
+          rm -rf dist/host
+          mkdir -p dist
+          cp -a jvm-bridge/build/install/kuroha-bridge dist/host
+          "$JAVA_HOME/bin/jlink" \
+            --add-modules "$JLINK_MODULES" \
+            --strip-debug --no-man-pages --no-header-files --compress=zip-6 \
+            --output dist/host/jre
+
+      - name: Build Kuroha release binary
+        run: cargo build --release -p kuroha-reader
+
+      - name: Stage Linux artifacts & build Flatpak bundle
+        run: |
+          VER="${{ steps.ver.outputs.version }}"
+          rm -rf dist/Kuroha dist/flatpak-stage
+          mkdir -p dist/Kuroha/bin
+          cp target/release/kuroha-reader dist/Kuroha/bin/kuroha-reader
+          cp -a dist/host dist/Kuroha/host
+          cp packaging/flatpak/kuroha.xrnix.app.desktop dist/Kuroha/
+          cp packaging/icons/kuroha.xrnix.app.svg dist/Kuroha/
+          cp packaging/icons/kuroha.xrnix.app.png dist/Kuroha/
+          tar -C dist -czf "dist/Kuroha-${VER}-linux-x86_64.tar.gz" Kuroha
+
+          mkdir -p dist/flatpak-stage
+          cp target/release/kuroha-reader dist/flatpak-stage/kuroha-reader
+          cp -a dist/host dist/flatpak-stage/host
+          cp packaging/flatpak/kuroha.xrnix.app.desktop dist/flatpak-stage/
+          cp packaging/flatpak/kuroha.xrnix.app.metainfo.xml dist/flatpak-stage/
+          cp packaging/icons/kuroha.xrnix.app.svg dist/flatpak-stage/
+          cp packaging/icons/kuroha.xrnix.app.png dist/flatpak-stage/
+
+          flatpak remote-add --user --if-not-exists flathub https://dl.flathub.org/repo/flathub.flatpakrepo
+          flatpak install --user -y --noninteractive flathub org.gnome.Platform//47 org.gnome.Sdk//47
+          flatpak-builder --user --force-clean --repo=repo build-dir packaging/flatpak/kuroha.xrnix.app.yml
+          flatpak build-bundle repo "dist/Kuroha-${VER}-linux-x86_64.flatpak" kuroha.xrnix.app
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: linux-artifacts
+          path: |
+            dist/Kuroha-*-linux-x86_64.flatpak
+            dist/Kuroha-*-linux-x86_64.tar.gz
+
+  build-windows:
+    name: Windows (Installer + Portable)
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Determine version
+        id: ver
+        shell: pwsh
+        run: |
+          if ("${{ github.event_name }}" -eq "workflow_dispatch") {
+            echo "version=${{ github.event.inputs.version }}" >> $env:GITHUB_OUTPUT
+          } else {
+            $tag = "${{ github.ref_name }}" -replace "^v", ""
+            echo "version=$tag" >> $env:GITHUB_OUTPUT
+          }
+
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "21"
+
+      - name: Build JVM bridge & trimmed Windows JRE
+        shell: pwsh
+        run: |
+          Push-Location jvm-bridge
+          .\gradlew.bat installDist --no-daemon
+          Pop-Location
+          New-Item -ItemType Directory -Force -Path dist\windows-stage | Out-Null
+          Copy-Item -Recurse -Force jvm-bridge\build\install\kuroha-bridge dist\windows-stage\host
+          & "$env:JAVA_HOME\bin\jlink.exe" `
+            --add-modules "$env:JLINK_MODULES" `
+            --strip-debug --no-man-pages --no-header-files --compress=zip-6 `
+            --output dist\windows-stage\host\jre
+
+      - name: Install NASM for AVIF/rav1d
+        shell: pwsh
+        run: |
+          choco install nasm -y --no-progress
+          echo "C:\Program Files\NASM" >> $env:GITHUB_PATH
+
+      - name: Build Kuroha release binary
+        run: cargo build --release -p kuroha-reader
+
+      - name: Build Inno Setup installer & portable zip
+        shell: pwsh
+        run: |
+          $ver = "${{ steps.ver.outputs.version }}"
+          Copy-Item -Force target\release\kuroha-reader.exe dist\windows-stage\kuroha-reader.exe
+
+          New-Item -ItemType Directory -Force -Path dist\Kuroha | Out-Null
+          Copy-Item -Recurse -Force dist\windows-stage\* dist\Kuroha\
+          Compress-Archive -Path dist\Kuroha -DestinationPath "dist\Kuroha-$ver-windows-x86_64.zip" -Force
+
+          $iscc = "C:\Program Files (x86)\Inno Setup 6\ISCC.exe"
+          if (-not (Test-Path $iscc)) { $iscc = "iscc" }
+          & $iscc "/DAppVersion=$ver" "packaging\windows\Kuroha.iss"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: windows-artifacts
+          path: |
+            dist/Kuroha-Setup-*-windows-x86_64.exe
+            dist/Kuroha-*-windows-x86_64.zip
+
+  build-macos:
+    name: macOS (Apple Silicon DMG)
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Determine version
+        id: ver
+        run: |
+          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
+            echo "version=${{ github.event.inputs.version }}" >> "$GITHUB_OUTPUT"
+          else
+            echo "version=${GITHUB_REF_NAME#v}" >> "$GITHUB_OUTPUT"
+          fi
+
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "21"
+
+      - name: Build JVM bridge & trimmed macOS JRE
+        run: |
+          chmod +x jvm-bridge/gradlew
+          (cd jvm-bridge && ./gradlew installDist --no-daemon)
+          rm -rf dist/host
+          mkdir -p dist
+          cp -a jvm-bridge/build/install/kuroha-bridge dist/host
+          "$JAVA_HOME/bin/jlink" \
+            --add-modules "$JLINK_MODULES" \
+            --strip-debug --no-man-pages --no-header-files --compress=zip-6 \
+            --output dist/host/jre
+
+      - name: Build Kuroha release binary
+        run: cargo build --release -p kuroha-reader
+
+      - name: Package Kuroha.app into DMG
+        run: |
+          chmod +x packaging/macos/package_dmg.sh
+          ./packaging/macos/package_dmg.sh "${{ steps.ver.outputs.version }}" arm64
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: macos-artifacts
+          path: dist/Kuroha-*-macos-arm64.dmg
+
+  publish-release:
+    name: Publish GitHub Release
+    needs: [build-linux, build-windows, build-macos]
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: release-files
+          merge-multiple: true
+
+      - name: Generate SHA256 checksums
+        working-directory: release-files
+        run: sha256sum * > SHA256SUMS.txt
+
+      - name: Create GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          generate_release_notes: true
+          files: release-files/*

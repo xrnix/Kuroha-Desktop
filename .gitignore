@@ -1,0 +1,28 @@
+# Rust build artifacts
+/target/
+desktop/target/
+crates/*/target/
+**/*.rs.bk
+
+# Gradle / JVM bridge build artifacts
+jvm-bridge/build/
+jvm-bridge/.gradle/
+jvm-bridge/.kotlin/
+
+# Packaging & release staging
+dist/
+build-dir/
+repo/
+.flatpak-builder/
+*.flatpak
+*.dmg
+*.exe
+*.tar.gz
+*.zip
+
+# OS & editor files
+.DS_Store
+Thumbs.db
+.idea/
+.vscode/
+*.swp

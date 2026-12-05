@@ -1,0 +1,30 @@
+app-id: kuroha.xrnix.app
+runtime: org.gnome.Platform
+runtime-version: '47'
+sdk: org.gnome.Sdk
+command: kuroha-reader
+finish-args:
+  - --share=network
+  - --share=ipc
+  - --socket=wayland
+  - --socket=fallback-x11
+  - --device=dri
+  - --talk-name=org.freedesktop.secrets
+  - --talk-name=org.freedesktop.Notifications
+  - --filesystem=xdg-download
+  - --env=JAVA_HOME=/app/host/jre
+
+modules:
+  - name: kuroha
+    buildsystem: simple
+    build-commands:
+      - install -Dm755 kuroha-reader /app/bin/kuroha-reader
+      - cp -a host /app/host
+      - chmod +x /app/host/bin/kuroha-bridge
+      - install -Dm644 kuroha.xrnix.app.desktop /app/share/applications/kuroha.xrnix.app.desktop
+      - install -Dm644 kuroha.xrnix.app.metainfo.xml /app/share/metainfo/kuroha.xrnix.app.metainfo.xml
+      - install -Dm644 kuroha.xrnix.app.svg /app/share/icons/hicolor/scalable/apps/kuroha.xrnix.app.svg
+      - install -Dm644 kuroha.xrnix.app.png /app/share/icons/hicolor/512x512/apps/kuroha.xrnix.app.png
+    sources:
+      - type: dir
+        path: ../../dist/flatpak-stage

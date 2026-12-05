@@ -1,0 +1,29 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<component type="desktop-application">
+  <id>kuroha.xrnix.app</id>
+  <name>Kuroha</name>
+  <summary>Manga Reader</summary>
+  <developer id="io.github.xrnix">
+    <name>xrnix</name>
+  </developer>
+  <metadata_license>CC0-1.0</metadata_license>
+  <project_license>GPL-3.0-or-later</project_license>
+  <description>
+    <p>
+      Kuroha is a native desktop manga and manhwa reader built with Rust and GPUI.
+      Browse curated AniList and MangaDex catalogs, organize your library with custom categories
+      and trackers, download chapters for offline reading, and read in paged or vertical webtoon mode.
+    </p>
+  </description>
+  <launchable type="desktop-id">kuroha.xrnix.app.desktop</launchable>
+  <url type="homepage">https://github.com/xrnix/Kuroha-desktop</url>
+  <url type="bugtracker">https://github.com/xrnix/Kuroha-desktop/issues</url>
+  <content_rating type="oars-1.1" />
+  <releases>
+    <release version="0.8.0" date="2026-12-06">
+      <description>
+        <p>Initial desktop release with Explore (AniList + MangaDex), Library categories and trackers, Downloads queue, Extension hub, and GPUI reader.</p>
+      </description>
+    </release>
+  </releases>
+</component>

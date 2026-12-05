@@ -1,0 +1,74 @@
+[package]
+name = "kuroha-reader"
+version = "0.8.0"
+edition = "2024"
+
+[dependencies]
+kuroha-media = { path = "../crates/kuroha-media" }
+gpui = { git = "https://github.com/Chelys-Bit-Perfect-Player/gpui", rev = "df270126f81f3a1ead91d27591aee61621a7cd5a" }
+# Without font-kit, GPUI on macOS uses a text system that draws nothing.
+gpui_platform = { git = "https://github.com/Chelys-Bit-Perfect-Player/gpui", rev = "df270126f81f3a1ead91d27591aee61621a7cd5a", features = ["font-kit", "wayland", "x11"] }
+wry = "0.57"
+futures = "0.3"
+async-lock = "3"
+serde_json = "1"
+serde = { version = "1", features = ["derive"] }
+ureq = "3"
+# Tracker sign-in state. Already pulled in by other crates.
+getrandom = "0.3"
+# SyncYomi bodies are gzipped.
+flate2 = "1"
+# Same version GPUI uses, for decoding covers off the main thread.
+image = { version = "0.25", default-features = false, features = ["bmp", "gif", "jpeg", "png", "webp"] }
+jxl-oxide = { version = "0.12", features = ["image"] }
+semver = "1"
+sysinfo = { version = "0.31", default-features = false, features = ["system"] }
+avif-decode = { version = "3.0.0", default-features = false }
+zip = { version = "2", default-features = false, features = ["deflate"] }
+rusqlite = { version = "0.43.0", features = ["bundled"] }
+
+# Native archive, image, GPU and service helpers.
+memmap2 = "0.9"
+blake3 = "1"
+discord-rich-presence = "0.2"
+fast_image_resize = "6.2"
+keyring = { version = "3.6", default-features = false, features = ["apple-native", "windows-native", "sync-secret-service"] }
+notify-debouncer-mini = "0.7"
+rayon = "1"
+sevenz-rust2 = "0.25"
+tar = "0.4"
+tempfile = "3"
+walkdir = "2.5"
+wgpu = "30"
+zune-core = "0.5"
+zune-image = { version = "0.5", default-features = false, features = ["jpeg", "png", "webp", "jpeg-xl", "simd"] }
+pollster = "0.4"
+unrar = { version = "0.5", optional = true }
+
+[features]
+default = []
+cbr-unrar = ["kuroha-media/cbr-unrar"]
+
+# macOS's allocator held on to ~340 MB of freed decode buffers; on Linux glibc's
+# mmap-based allocator releases decode pages immediately, so mimalloc is skipped there.
+[target.'cfg(not(target_os = "linux"))'.dependencies]
+mimalloc = { version = "0.1", default-features = false }
+
+# The WebView2 calls wry doesn't wrap. Same versions wry uses.
+[target.'cfg(windows)'.dependencies]
+webview2-com = "0.39"
+windows = { version = "0.62", features = ["Win32_Foundation", "Win32_UI_WindowsAndMessaging", "Win32_UI_Shell", "Win32_System_Com"] }
+
+# The WebKit calls wry doesn't wrap, for extensions' hidden WebViews.
+[target.'cfg(target_os = "macos")'.dependencies]
+block2 = "0.6"
+objc2 = "0.6"
+objc2-foundation = { version = "0.3", default-features = false, features = ["std", "NSString", "NSURL", "NSError"] }
+objc2-app-kit = { version = "0.3", default-features = false, features = ["std", "NSEvent", "NSResponder", "NSView", "NSWindow", "NSGraphicsContext"] }
+objc2-web-kit = { version = "0.3", default-features = false, features = ["std", "objc2-app-kit", "block2", "WKWebView", "WKWebViewConfiguration", "WKPreferences", "WKUserScript", "WKUserContentController", "WKContentRuleList", "WKContentRuleListStore"] }
+
+# The GTK calls wry doesn't wrap. Same versions wry uses.
+[target.'cfg(target_os = "linux")'.dependencies]
+gtk = "0.18"
+glib = "0.18"
+webkit2gtk = { version = "=2.0.2", features = ["v2_38"] }

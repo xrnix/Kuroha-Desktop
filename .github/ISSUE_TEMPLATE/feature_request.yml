@@ -1,0 +1,11 @@
+name: Feature Request
+description: Suggest an improvement or new capability
+labels: ["enhancement"]
+body:
+  - type: textarea
+    id: proposal
+    attributes:
+      label: What would you like to see?
+      description: Explain what you want and how it fits into your reading workflow.
+    validations:
+      required: true

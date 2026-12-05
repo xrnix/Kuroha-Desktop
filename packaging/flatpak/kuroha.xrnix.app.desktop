@@ -1,0 +1,11 @@
+[Desktop Entry]
+Type=Application
+Name=Kuroha
+GenericName=Manga Reader
+Comment=Native desktop manga and manhwa reader
+Exec=kuroha-reader %U
+Icon=kuroha.xrnix.app
+Terminal=false
+Categories=Graphics;Viewer;Utility;
+Keywords=manga;manhwa;manhua;comic;reader;cbz;
+StartupWMClass=kuroha.xrnix.app

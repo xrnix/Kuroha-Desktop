@@ -1,0 +1,29 @@
+name: Bug Report
+description: Report a crash, rendering glitch, or broken feature
+labels: ["bug"]
+body:
+  - type: input
+    id: version
+    attributes:
+      label: Kuroha Version
+      placeholder: "v0.8.0"
+    validations:
+      required: true
+  - type: dropdown
+    id: platform
+    attributes:
+      label: Platform
+      options:
+        - Linux (Flatpak)
+        - Linux (Tarball / Source)
+        - Windows (Installer / Portable)
+        - macOS (Apple Silicon)
+    validations:
+      required: true
+  - type: textarea
+    id: description
+    attributes:
+      label: What happened?
+      description: Describe the issue and how to reproduce it.
+    validations:
+      required: true

@@ -1,0 +1,245 @@
+//! Asynchronous JSON-lines RPC bridge to the companion JVM host process.
+
+use futures::channel::{mpsc, oneshot};
+use serde_json::{Value, json};
+use std::collections::HashMap;
+use std::fmt;
+use std::io::{BufRead, BufReader, Write};
+use std::path::{Path, PathBuf};
+use std::process::{Child, ChildStderr, ChildStdin, ChildStdout, Command, Stdio};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, OnceLock};
+
+#[derive(Debug, Clone)]
+pub enum BridgeError {
+    Challenge { url: String, user_agent: String },
+    Failed(String),
+}
+
+impl fmt::Display for BridgeError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Challenge { url, .. } => write!(f, "Cloudflare gate encountered at {url}"),
+            Self::Failed(reason) => f.write_str(reason),
+        }
+    }
+}
+
+type ReplyOutcome = Result<Value, BridgeError>;
+type PendingReplies = Arc<Mutex<HashMap<u64, oneshot::Sender<ReplyOutcome>>>>;
+
+pub struct JvmBridge {
+    stdin: Mutex<ChildStdin>,
+    wv_rx: Mutex<Option<mpsc::UnboundedReceiver<Value>>>,
+    pending: PendingReplies,
+    next_id: AtomicU64,
+    child: Mutex<Child>,
+}
+
+impl JvmBridge {
+    pub fn spawn(bin: &Path, data_dir: &Path, heap_mb: u32) -> std::io::Result<Arc<Self>> {
+        let mut proc_cmd = Command::new(bin);
+        if let Some(jre_dir) = bin
+            .parent()
+            .and_then(Path::parent)
+            .map(|dir| dir.join("jre"))
+            .filter(|dir| dir.exists())
+        {
+            proc_cmd.env("JAVA_HOME", jre_dir);
+        }
+        #[cfg(windows)]
+        std::os::windows::process::CommandExt::creation_flags(&mut proc_cmd, 0x0800_0000);
+
+        let heap_flags = format!(
+            "-Xms8m -Xmx{heap_mb}m -XX:+UseSerialGC -XX:MaxHeapFreeRatio=20 -XX:MinHeapFreeRatio=10 -XX:-ShrinkHeapInSteps"
+        );
+        let mut child_proc = proc_cmd
+            .arg(data_dir)
+            .env("KUROHA_BRIDGE_OPTS", heap_flags)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()?;
+
+        let stderr = child_proc.stderr.take().expect("stderr pipe");
+        let stdout = child_proc.stdout.take().expect("stdout pipe");
+        let stdin = child_proc.stdin.take().expect("stdin pipe");
+
+        forward_stderr(stderr);
+        let pending: PendingReplies = Arc::default();
+        let (wv_tx, wv_rx) = mpsc::unbounded();
+        route_stdout(stdout, pending.clone(), wv_tx);
+
+        Ok(Arc::new(Self {
+            stdin: Mutex::new(stdin),
+            wv_rx: Mutex::new(Some(wv_rx)),
+            pending,
+            next_id: AtomicU64::new(1),
+            child: Mutex::new(child_proc),
+        }))
+    }
+
+    pub async fn call(&self, op: &str, mut params: Value) -> ReplyOutcome {
+        let req_id = self.next_id.fetch_add(1, Ordering::Relaxed);
+        params["id"] = req_id.into();
+        params["op"] = op.into();
+
+        let (tx, rx) = oneshot::channel();
+        self.pending.lock().unwrap().insert(req_id, tx);
+
+        let send_res = {
+            let mut pipe = self.stdin.lock().unwrap();
+            writeln!(pipe, "{params}").and_then(|_| pipe.flush())
+        };
+        if let Err(err) = send_res {
+            self.pending.lock().unwrap().remove(&req_id);
+            return Err(BridgeError::Failed(format!("extension host is not running: {err}")));
+        }
+
+        rx.await
+            .unwrap_or_else(|_| Err(BridgeError::Failed("Extension engine disconnected".into())))
+    }
+
+    pub fn drain_webview_queue(&self) -> Option<mpsc::UnboundedReceiver<Value>> {
+        self.wv_rx.lock().unwrap().take()
+    }
+
+    pub fn notify(&self, event: &Value) {
+        if let Ok(mut pipe) = self.stdin.lock() {
+            let _ = writeln!(pipe, "{event}").and_then(|_| pipe.flush());
+        }
+    }
+
+    pub async fn push_host_cookies(&self, url: &str, cookies: Vec<String>) -> ReplyOutcome {
+        self.call("setCookies", json!({ "url": url, "cookies": cookies })).await
+    }
+}
+
+impl Drop for JvmBridge {
+    fn drop(&mut self) {
+        if let Ok(mut guard) = self.child.lock() {
+            let _ = guard.kill();
+        }
+    }
+}
+
+fn forward_stderr(stream: ChildStderr) {
+    std::thread::spawn(move || {
+        let mut reader = BufReader::new(stream);
+        let mut line_buf = Vec::new();
+        while reader.read_until(b'\n', &mut line_buf).is_ok_and(|n| n > 0) {
+            eprint!("{}", String::from_utf8_lossy(&line_buf));
+            line_buf.clear();
+        }
+    });
+}
+
+fn route_stdout(stream: ChildStdout, pending: PendingReplies, wv_tx: mpsc::UnboundedSender<Value>) {
+    std::thread::spawn(move || {
+        for raw_line in BufReader::new(stream).lines() {
+            let Ok(text) = raw_line else { break };
+            let Ok(envelope) = serde_json::from_str::<Value>(&text) else { continue };
+            if envelope.get("wv").is_some() {
+                let _ = wv_tx.unbounded_send(envelope);
+                continue;
+            }
+            let Some(req_id) = envelope["id"].as_u64() else { continue };
+            if let Some(tx) = pending.lock().unwrap().remove(&req_id) {
+                let _ = tx.send(decode_rpc_reply(envelope));
+            }
+        }
+        eprintln!("Extension engine stopped unexpectedly.");
+        for (_, tx) in pending.lock().unwrap().drain() {
+            let _ = tx.send(Err(BridgeError::Failed("Extension engine stopped".into())));
+        }
+    });
+}
+
+fn decode_rpc_reply(envelope: Value) -> ReplyOutcome {
+    if let Some(gate) = envelope.get("challenge") {
+        return Err(BridgeError::Challenge {
+            url: gate["url"].as_str().unwrap_or_default().into(),
+            user_agent: gate["userAgent"].as_str().unwrap_or_default().into(),
+        });
+    }
+    match envelope.get("error") {
+        Some(err) => Err(BridgeError::Failed(err.as_str().unwrap_or("unrecognized bridge error").into())),
+        None => Ok(envelope["result"].clone()),
+    }
+}
+
+pub static ACTIVE_HEAP_MB: OnceLock<u32> = OnceLock::new();
+pub const HEAP_PRESETS_MB: [u32; 4] = [64, 128, 256, 512];
+
+pub fn detect_heap_mb() -> u32 {
+    static DETECTED: OnceLock<u32> = OnceLock::new();
+    *DETECTED.get_or_init(|| {
+        let mut info = sysinfo::System::new();
+        info.refresh_memory();
+        compute_heap_mb(info.total_memory())
+    })
+}
+
+fn compute_heap_mb(ram_bytes: u64) -> u32 {
+    ((ram_bytes >> 27) as u32).clamp(64, 96)
+}
+
+pub fn launcher_path() -> PathBuf {
+    let launcher = if cfg!(windows) { "kuroha-bridge.bat" } else { "kuroha-bridge" };
+    if let Some(custom) = std::env::var_os("KUROHA_HOST") {
+        return custom.into();
+    }
+    let packaged = std::env::current_exe().ok().and_then(|exe| {
+        let dir = exe.parent()?;
+        let direct = dir.join("host/bin").join(launcher);
+        if direct.exists() {
+            return Some(direct);
+        }
+        let sibling = dir.parent()?.join("host/bin").join(launcher);
+        sibling.exists().then_some(sibling)
+    });
+    packaged.unwrap_or_else(|| {
+        Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../jvm-bridge/build/install/kuroha-bridge/bin")
+            .join(launcher)
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_heap_budget_scaling() {
+        let gib = 1024 * 1024 * 1024;
+        assert_eq!(compute_heap_mb(4 * gib), 64);
+        assert_eq!(compute_heap_mb(16 * gib), 96);
+        assert_eq!(compute_heap_mb(64 * gib), 96);
+    }
+
+    #[test]
+    fn test_rpc_reply_decoding() {
+        assert_eq!(decode_rpc_reply(json!({"id":1,"result":[1,2]})).unwrap(), json!([1, 2]));
+        assert!(matches!(decode_rpc_reply(json!({"id":1,"error":"boom"})), Err(BridgeError::Failed(msg)) if msg == "boom"));
+        assert!(matches!(
+            decode_rpc_reply(json!({"id":1,"error":"x","challenge":{"url":"https://a/","userAgent":"UA"}})),
+            Err(BridgeError::Challenge { url, user_agent }) if url == "https://a/" && user_agent == "UA"
+        ));
+    }
+
+    #[test]
+    fn test_live_host_roundtrip() {
+        let bin_path = launcher_path();
+        if !bin_path.exists() {
+            eprintln!("skipping: {} not built", bin_path.display());
+            return;
+        }
+        let sandbox = std::env::temp_dir().join(format!("kuroha-bridge-test-{}", std::process::id()));
+        let bridge = JvmBridge::spawn(&bin_path, &sandbox, 64).unwrap();
+        let cookie_res = futures::executor::block_on(bridge.push_host_cookies("https://example.com/", vec!["a=1; Path=/".into()]));
+        assert_eq!(cookie_res.unwrap(), json!(true));
+        let bad_res = futures::executor::block_on(bridge.call("nope", json!({})));
+        assert!(matches!(bad_res, Err(BridgeError::Failed(msg)) if msg.contains("unknown op")));
+        let _ = std::fs::remove_dir_all(sandbox);
+    }
+}

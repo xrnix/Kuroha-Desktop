@@ -1,0 +1,1465 @@
+//! Extension catalog, multi-select filter studio, and repository manager.
+
+use crate::controls::{InputField, InputSignal};
+use crate::covers::{CoverSource, CoverStore};
+use crate::extensions::{self, ExtBundle};
+use crate::images::TextureCache;
+use crate::registry::ExtensionRegistry;
+use crate::store::LibraryStore;
+use crate::{CLR_ACCENT, CLR_ACCENT_FG, CLR_BG, CLR_FAINT, CLR_HOVER, CLR_LINE, CLR_MUTED, CLR_RULE, CLR_SURFACE, CLR_TEXT, ON_ACCENT, u};
+use gpui::{
+    AnyElement, App, AppContext, Context, Entity, FontWeight, InteractiveElement, IntoElement,
+    ListState, ObjectFit, ParentElement, Render, SharedString, StatefulInteractiveElement, Styled,
+    StyledImage, Subscription, Window, div, img, list, prelude::FluentBuilder,
+};
+use std::collections::{BTreeSet, HashMap, HashSet};
+use std::sync::Arc;
+
+const RAIL_W: f32 = crate::SUB_RAIL_W;
+const RAIL_GAP: f32 = crate::SUB_RAIL_GAP;
+const GRID_GAP: f32 = 12.0;
+const CARD_MIN_W: f32 = 290.0;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ExtTab {
+    Installed,
+    Browse,
+    Repos,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+struct ContentFilter {
+    sfw: bool,
+    mixed: bool,
+    nsfw: bool,
+}
+
+impl Default for ContentFilter {
+    fn default() -> Self {
+        Self {
+            sfw: true,
+            mixed: true,
+            nsfw: false,
+        }
+    }
+}
+
+impl ContentFilter {
+    fn matches(self, ext: &ExtBundle) -> bool {
+        if ext.nsfw {
+            self.nsfw
+        } else if ext.mixed {
+            self.mixed
+        } else {
+            self.sfw
+        }
+    }
+
+    fn is_default(self) -> bool {
+        self == Self::default()
+    }
+}
+
+pub struct ExtensionCatalog {
+    registry: Entity<ExtensionRegistry>,
+    store: Entity<LibraryStore>,
+    cache: Entity<TextureCache>,
+    pub search: Entity<InputField>,
+    repo_input: Entity<InputField>,
+    active_tab: ExtTab,
+    lang_filters: BTreeSet<String>,
+    content_filter: ContentFilter,
+    icons: CoverStore,
+    adding_repo: bool,
+    filters_open: bool,
+    repo_err: Option<String>,
+    settings_sheet: Option<(Entity<crate::ext_settings::ExtPrefsSheet>, Subscription)>,
+    installed_exts: Vec<ExtBundle>,
+    available_exts: Vec<ExtBundle>,
+    cols: usize,
+    browse_list: ListState,
+    installed_list: ListState,
+    last_zoom: f32,
+    index_sig: Option<(usize, usize)>,
+    index_total: usize,
+    revision: u64,
+    built_sig: Option<(u64, String, Vec<String>, ContentFilter)>,
+    expanded_exts: Vec<ExtBundle>,
+    known_pkgs: HashSet<String>,
+    lang_counts: Vec<(String, usize)>,
+    _subs: Vec<Subscription>,
+}
+
+impl ExtensionCatalog {
+    pub fn new(
+        registry: Entity<ExtensionRegistry>,
+        store: Entity<LibraryStore>,
+        cache: Entity<TextureCache>,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let search = cx.new(|cx| InputField::new("Search extensions…", cx));
+        let repo_input = cx.new(|cx| InputField::new("Paste a repo URL (index.min.json)", cx));
+        let subs = vec![
+            cx.observe(&registry, |this, _, cx| {
+                this.revision += 1;
+                cx.notify();
+            }),
+            cx.observe(&store, |this, _, cx| {
+                this.revision += 1;
+                cx.notify();
+            }),
+            cx.subscribe(&search, |_, _, _: &InputSignal, cx| cx.notify()),
+            cx.subscribe(&repo_input, |this, _, _: &InputSignal, cx| this.submit_repo(cx)),
+        ];
+
+        Self {
+            registry,
+            store,
+            cache,
+            search,
+            repo_input,
+            active_tab: ExtTab::Browse,
+            lang_filters: BTreeSet::new(),
+            content_filter: ContentFilter::default(),
+            icons: CoverStore::default(),
+            adding_repo: false,
+            filters_open: false,
+            repo_err: None,
+            settings_sheet: None,
+            installed_exts: Vec::new(),
+            available_exts: Vec::new(),
+            cols: 2,
+            browse_list: ListState::new(0, gpui::ListAlignment::Top, gpui::px(800.0)),
+            installed_list: ListState::new(0, gpui::ListAlignment::Top, gpui::px(600.0)),
+            last_zoom: crate::ui_scale(),
+            index_sig: None,
+            index_total: 0,
+            revision: 0,
+            built_sig: None,
+            expanded_exts: Vec::new(),
+            known_pkgs: HashSet::new(),
+            lang_counts: Vec::new(),
+            _subs: subs,
+        }
+    }
+
+    fn active_filter_count(&self) -> usize {
+        self.lang_filters.len() + usize::from(!self.content_filter.is_default())
+    }
+
+    fn reset_filters(&mut self, cx: &mut Context<Self>) {
+        self.lang_filters.clear();
+        self.content_filter = ContentFilter::default();
+        cx.notify();
+    }
+
+    fn submit_repo(&mut self, cx: &mut Context<Self>) {
+        let raw_url = self.repo_input.read(cx).text.trim().to_string();
+        if raw_url.is_empty() || self.adding_repo {
+            return;
+        }
+        self.adding_repo = true;
+        self.repo_err = None;
+        cx.notify();
+
+        cx.spawn(async move |this, cx| {
+            let res = cx
+                .background_executor()
+                .spawn(async move { extensions::register_repo(&raw_url) })
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                this.adding_repo = false;
+                match res {
+                    Ok(repo) => {
+                        this.store.update(cx, |s, cx| s.register_repo(repo, cx));
+                        this.repo_input.update(cx, |i, _| i.text.clear());
+                        this.reload_repos(cx);
+                    }
+                    Err(err) => this.repo_err = Some(err),
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn reload_repos(&mut self, cx: &mut Context<Self>) {
+        let repos = self.store.read(cx).repos().to_vec();
+        self.registry
+            .update(cx, |r, cx| r.reload_repo_index(repos, cx));
+    }
+
+    fn open_ext_settings(&mut self, pkg: &str, site: Option<&str>, cx: &mut Context<Self>) {
+        let reg = self.registry.read(cx);
+        let enabled = reg.active_lang_codes(pkg, self.store.read(cx));
+        let mut matching: Vec<_> = reg
+            .sources
+            .iter()
+            .filter(|s| s.pkg == pkg && site.is_none_or(|n| extensions::extract_site_label(&s.name) == n))
+            .cloned()
+            .collect();
+        matching.sort_by_key(|s| (!enabled.contains(&s.lang), s.lang.clone()));
+
+        let handles: Vec<_> = matching.iter().filter_map(|s| reg.source(&s.id)).collect();
+        if handles.is_empty() {
+            return;
+        }
+        let store = self.store.clone();
+        let pkg_owned = pkg.to_string();
+        let view = cx.new(|cx| {
+            crate::ext_settings::ExtPrefsSheet::new(handles, enabled, pkg_owned, store, cx)
+        });
+        let sub = cx.subscribe(&view, |this, _, _: &crate::ext_settings::DismissSheet, cx| {
+            this.settings_sheet = None;
+            cx.notify();
+        });
+        self.settings_sheet = Some((view, sub));
+        cx.notify();
+    }
+
+    fn install_ext(&mut self, ext: &ExtBundle, cx: &mut Context<Self>) {
+        let installed = self.registry.read(cx).installed.contains(&ext.pkg);
+        if let Some(site) = &ext.site {
+            let mut active_sites = if installed {
+                self.store
+                    .read(cx)
+                    .sites(&ext.pkg)
+                    .cloned()
+                    .unwrap_or_else(|| ext.sites.clone())
+            } else {
+                Vec::new()
+            };
+            active_sites.push(site.clone());
+            self.store
+                .update(cx, |s, cx| s.save_enabled_sites(&ext.pkg, active_sites, cx));
+        }
+        if !installed {
+            self.registry
+                .update(cx, |r, cx| r.install(ext.clone(), cx));
+        }
+    }
+
+    fn uninstall_ext(&mut self, ext: &ExtBundle, cx: &mut Context<Self>) {
+        if let Some(site) = &ext.site {
+            let mut active_sites = self
+                .store
+                .read(cx)
+                .sites(&ext.pkg)
+                .cloned()
+                .unwrap_or_else(|| ext.sites.clone());
+            active_sites.retain(|s| s != site);
+            if !active_sites.is_empty() {
+                self.store
+                    .update(cx, |s, cx| s.save_enabled_sites(&ext.pkg, active_sites, cx));
+                return;
+            }
+        }
+        self.registry
+            .update(cx, |r, cx| r.uninstall(&ext.pkg, cx));
+    }
+
+    fn render_icon(&mut self, ext: &ExtBundle, px_size: f32, cx: &mut Context<Self>) -> AnyElement {
+        let badge_url = (!ext.badge_url.is_empty()).then_some(ext.badge_url.as_str());
+        let fetched = self.icons.get(
+            &self.cache,
+            Some(CoverSource::Icon),
+            badge_url,
+            |c: &mut ExtensionCatalog| &mut c.icons,
+            cx,
+        );
+
+        div()
+            .flex_none()
+            .size(u(px_size))
+            .rounded(u(crate::R_MD))
+            .overflow_hidden()
+            .bg(crate::rgb(CLR_BG))
+            .flex()
+            .items_center()
+            .justify_center()
+            .text_color(crate::rgb(CLR_MUTED))
+            .map(|d| match fetched {
+                Some(image) => d.child(img(image).size_full().object_fit(ObjectFit::Cover)),
+                None => d.child(crate::icon("icons/sources.svg", 16.0)),
+            })
+            .into_any_element()
+    }
+
+    fn render_installed_row(&mut self, idx: usize, cx: &mut Context<Self>) -> AnyElement {
+        let ext = self.installed_exts[idx].clone();
+        let icon = self.render_icon(&ext, 44.0, cx);
+        let reg = self.registry.read(cx);
+        let multi_lang = reg.languages(&ext.pkg).len() > 1;
+        let load_err = reg
+            .errors
+            .get(&ext.pkg)
+            .map(|e| format!("Couldn't load: {}", e.lines().next().unwrap_or(e)));
+        let installed_ver = reg
+            .versions
+            .get(&ext.pkg)
+            .cloned()
+            .unwrap_or_else(|| ext.version.clone());
+
+        let update_btn = (!ext.key.is_empty() && installed_ver != ext.version).then(|| {
+            let id = SharedString::from(format!("up-{}", ext_key(&ext)));
+            if reg.busy.contains(&ext.pkg) {
+                chip_button(id, "Updating…", false).opacity(0.6)
+            } else {
+                let target = ext.clone();
+                chip_button(id, "Update", true).on_click(cx.listener(move |this, _, _, cx| {
+                    this.registry
+                        .update(cx, |r, cx| r.install(target.clone(), cx));
+                }))
+            }
+        });
+
+        let settings_btn = reg.sources.iter().any(|s| s.pkg == ext.pkg).then(|| {
+            let pkg = ext.pkg.clone();
+            let site = ext.site.clone();
+            chip_button(SharedString::from(format!("set-{}", ext_key(&ext))), "Settings", false)
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    this.open_ext_settings(&pkg, site.as_deref(), cx);
+                }))
+        });
+
+        let target_rm = ext.clone();
+        let remove_btn =
+            chip_button(SharedString::from(format!("rm-{}", ext_key(&ext))), "Remove", false)
+                .on_click(cx.listener(move |this, _, _, cx| this.uninstall_ext(&target_rm, cx)));
+
+        let meta = if multi_lang {
+            format!("v{installed_ver}")
+        } else {
+            format!("{} · v{installed_ver}", ext.langs.join(" "))
+        };
+
+        div()
+            .w_full()
+            .pb(u(8.0))
+            .child(
+                div()
+                    .w_full()
+                    .px(u(16.0))
+                    .py(u(12.0))
+                    .rounded(u(crate::R_LG))
+                    .bg(crate::rgb(CLR_SURFACE))
+                    .hover(|d| d.bg(crate::rgb(CLR_HOVER)))
+                    .flex()
+                    .items_center()
+                    .gap_4()
+                    .child(icon)
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .flex()
+                            .flex_col()
+                            .gap(u(3.0))
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_baseline()
+                                    .gap_3()
+                                    .child(
+                                        div()
+                                            .text_size(u(15.0))
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(crate::rgb(CLR_TEXT))
+                                            .child(ext.name),
+                                    )
+                                    .child(
+                                        div()
+                                            .font_family(crate::fonts::mono())
+                                            .text_size(u(11.5))
+                                            .text_color(crate::rgb(CLR_MUTED))
+                                            .child(meta),
+                                    ),
+                            )
+                            .children(load_err.map(|msg| {
+                                div()
+                                    .text_size(u(12.5))
+                                    .text_color(crate::rgb(crate::DANGER))
+                                    .child(msg)
+                            })),
+                    )
+                    .child(
+                        div()
+                            .flex_none()
+                            .flex()
+                            .items_center()
+                            .gap(u(6.0))
+                            .children(update_btn)
+                            .children(settings_btn)
+                            .child(remove_btn),
+                    ),
+            )
+            .into_any_element()
+    }
+
+    fn render_available_card(&mut self, idx: usize, cx: &mut Context<Self>) -> AnyElement {
+        let ext = self.available_exts[idx].clone();
+        let icon = self.render_icon(&ext, 42.0, cx);
+        let busy = self.registry.read(cx).busy.contains(&ext.pkg);
+        let id = SharedString::from(format!("add-{}", ext_key(&ext)));
+
+        let action = if busy {
+            div()
+                .id(id)
+                .h(u(32.0))
+                .px(u(12.0))
+                .rounded(u(crate::R_MD))
+                .bg(crate::rgb(CLR_HOVER))
+                .flex()
+                .items_center()
+                .text_size(u(12.5))
+                .text_color(crate::rgb(CLR_MUTED))
+                .opacity(0.7)
+                .child("Installing…")
+        } else {
+            let target = ext.clone();
+            div()
+                .id(id)
+                .h(u(32.0))
+                .px(u(14.0))
+                .flex_none()
+                .rounded(u(crate::R_MD))
+                .bg(crate::rgb(CLR_HOVER))
+                .flex()
+                .items_center()
+                .text_size(u(13.0))
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(crate::rgb(CLR_ACCENT_FG))
+                .cursor_pointer()
+                .hover(|s| {
+                    s.bg(crate::rgb(CLR_ACCENT))
+                        .text_color(crate::rgb(ON_ACCENT))
+                })
+                .child("Install")
+                .on_click(cx.listener(move |this, _, _, cx| this.install_ext(&target, cx)))
+        };
+
+        let rating_tag = if ext.nsfw {
+            Some(("18+", crate::DANGER))
+        } else if ext.mixed {
+            Some(("Mixed", CLR_MUTED))
+        } else {
+            None
+        };
+
+        div()
+            .flex_1()
+            .min_w_0()
+            .p(u(14.0))
+            .flex()
+            .items_center()
+            .gap(u(12.0))
+            .rounded(u(crate::R_LG))
+            .bg(crate::rgb(CLR_SURFACE))
+            .hover(|d| d.bg(crate::rgb(CLR_HOVER)))
+            .child(icon)
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .flex()
+                    .flex_col()
+                    .gap(u(3.0))
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(u(6.0))
+                            .child(
+                                div()
+                                    .min_w_0()
+                                    .truncate()
+                                    .text_size(u(14.5))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(crate::rgb(CLR_TEXT))
+                                    .child(ext.name),
+                            )
+                            .when_some(rating_tag, |d, (tag, color)| {
+                                d.child(
+                                    div()
+                                        .flex_none()
+                                        .px(u(5.0))
+                                        .py(u(1.0))
+                                        .rounded(u(crate::R_XS))
+                                        .bg(crate::rgb(CLR_BG))
+                                        .font_family(crate::fonts::mono())
+                                        .text_size(u(10.0))
+                                        .text_color(crate::rgb(color))
+                                        .child(tag),
+                                )
+                            }),
+                    )
+                    .child(
+                        div()
+                            .truncate()
+                            .font_family(crate::fonts::mono())
+                            .text_size(u(11.5))
+                            .text_color(crate::rgb(CLR_MUTED))
+                            .child(format!("{} · v{}", ext.langs.join(" "), ext.version)),
+                    ),
+            )
+            .child(action)
+            .into_any_element()
+    }
+
+    fn render_browse_grid_row(&mut self, row_idx: usize, cx: &mut Context<Self>) -> AnyElement {
+        let start = row_idx * self.cols;
+        let end = ((row_idx + 1) * self.cols).min(self.available_exts.len());
+        let mut cells: Vec<AnyElement> = (start..end)
+            .map(|i| self.render_available_card(i, cx))
+            .collect();
+        while cells.len() < self.cols {
+            cells.push(div().flex_1().min_w_0().into_any_element());
+        }
+        div()
+            .w_full()
+            .flex()
+            .gap(u(GRID_GAP))
+            .pb(u(GRID_GAP))
+            .children(cells)
+            .into_any_element()
+    }
+
+    fn render_filters_modal(&mut self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        if !self.filters_open {
+            return None;
+        }
+        let cf = self.content_filter;
+        let total_avail = self.expanded_exts.len();
+        let matched = self.available_exts.len();
+
+        let rating_card = |id: &'static str,
+                           title: &'static str,
+                           desc: &'static str,
+                           active: bool,
+                           on_toggle: Box<dyn Fn(&mut ExtensionCatalog, &mut Context<ExtensionCatalog>)>| {
+            div()
+                .id(id)
+                .flex_1()
+                .min_w_0()
+                .p(u(14.0))
+                .rounded(u(crate::R_MD))
+                .bg(crate::rgb(if active { CLR_HOVER } else { CLR_BG }))
+                .cursor_pointer()
+                .hover(|s| s.bg(crate::rgb(CLR_HOVER)))
+                .flex()
+                .flex_col()
+                .gap(u(4.0))
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .child(
+                            div()
+                                .text_size(u(14.0))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(crate::rgb(if active { CLR_ACCENT_FG } else { CLR_TEXT }))
+                                .child(title),
+                        )
+                        .child(
+                            div()
+                                .size(u(8.0))
+                                .rounded_full()
+                                .bg(crate::rgb(if active { CLR_ACCENT } else { CLR_LINE })),
+                        ),
+                )
+                .child(
+                    div()
+                        .text_size(u(12.0))
+                        .text_color(crate::rgb(CLR_MUTED))
+                        .child(desc),
+                )
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    on_toggle(this, cx);
+                    cx.notify();
+                }))
+        };
+
+        let lang_chips: Vec<AnyElement> = self
+            .lang_counts
+            .iter()
+            .map(|(lang, count)| {
+                let active = self.lang_filters.contains(lang);
+                let lang_id = lang.clone();
+                let label = format!("{}  ({count})", lang.to_uppercase());
+                chip(SharedString::from(format!("flt-lang-{lang}")), label, active)
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        if !this.lang_filters.remove(&lang_id) {
+                            this.lang_filters.insert(lang_id.clone());
+                        }
+                        cx.notify();
+                    }))
+                    .into_any_element()
+            })
+            .collect();
+
+        Some(
+            div()
+                .id("ext-filters-scrim")
+                .occlude()
+                .absolute()
+                .inset_0()
+                .bg(crate::rgba((CLR_BG << 8) | 0xA8))
+                .flex()
+                .items_center()
+                .justify_center()
+                .p(u(24.0))
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.filters_open = false;
+                    cx.notify();
+                }))
+                .child(
+                    div()
+                        .id("ext-filters-card")
+                        .occlude()
+                        .w(u(660.0))
+                        .max_w_full()
+                        .max_h(gpui::relative(0.86))
+                        .p(u(22.0))
+                        .rounded(u(crate::R_LG))
+                        .bg(crate::rgb(CLR_SURFACE))
+                        .border_1()
+                        .border_color(crate::rgb(CLR_LINE))
+                        .flex()
+                        .flex_col()
+                        .gap(u(14.0))
+                        .on_click(cx.listener(|_, _, _, cx| cx.stop_propagation()))
+                        .child(
+                            div()
+                                .pb(u(12.0))
+                                .border_b_1()
+                                .border_color(crate::rgb(CLR_RULE))
+                                .flex()
+                                .items_center()
+                                .justify_between()
+                                .child(
+                                    div()
+                                        .flex()
+                                        .flex_col()
+                                        .gap(u(2.0))
+                                        .child(
+                                            div()
+                                                .text_size(u(16.0))
+                                                .font_weight(FontWeight::SEMIBOLD)
+                                                .text_color(crate::rgb(CLR_TEXT))
+                                                .child("Extension Filters"),
+                                        )
+                                        .child(
+                                            div()
+                                                .font_family(crate::fonts::mono())
+                                                .text_size(u(11.0))
+                                                .text_color(crate::rgb(CLR_MUTED))
+                                                .child(format!("{matched} of {total_avail} sources matched")),
+                                        ),
+                                )
+                                .child(
+                                    chip_button("ext-flt-close", "Done", true).on_click(
+                                        cx.listener(|this, _, _, cx| {
+                                            this.filters_open = false;
+                                            cx.notify();
+                                        }),
+                                    ),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .id("ext-flt-scroll")
+                                .flex_1()
+                                .min_h_0()
+                                .overflow_y_scroll()
+                                .flex()
+                                .flex_col()
+                                .gap(u(14.0))
+                                .child(
+                                    div()
+                                        .p(u(14.0))
+                                        .rounded(u(crate::R_MD))
+                                        .bg(crate::rgb(CLR_BG))
+                                        .flex()
+                                        .flex_col()
+                                        .gap(u(10.0))
+                                        .child(
+                                            div()
+                                                .flex()
+                                                .items_center()
+                                                .justify_between()
+                                                .child(
+                                                    div()
+                                                        .font_family(crate::fonts::mono())
+                                                        .text_size(u(10.5))
+                                                        .text_color(crate::rgb(CLR_MUTED))
+                                                        .child("CONTENT RATING (MULTI-SELECT)"),
+                                                )
+                                                .child(
+                                                    chip("flt-rating-all", "Select All", cf.sfw && cf.mixed && cf.nsfw)
+                                                        .on_click(cx.listener(|this, _, _, cx| {
+                                                            this.content_filter = ContentFilter {
+                                                                sfw: true,
+                                                                mixed: true,
+                                                                nsfw: true,
+                                                            };
+                                                            cx.notify();
+                                                        })),
+                                                ),
+                                        )
+                                        .child(
+                                            div()
+                                                .w_full()
+                                                .flex()
+                                                .gap(u(10.0))
+                                                .child(rating_card(
+                                                    "flt-sfw",
+                                                    "SFW",
+                                                    "Safe-for-work sources only",
+                                                    cf.sfw,
+                                                    Box::new(|this, _| this.content_filter.sfw = !this.content_filter.sfw),
+                                                ))
+                                                .child(rating_card(
+                                                    "flt-mixed",
+                                                    "Mixed",
+                                                    "General sources with 18+ entries",
+                                                    cf.mixed,
+                                                    Box::new(|this, _| this.content_filter.mixed = !this.content_filter.mixed),
+                                                ))
+                                                .child(rating_card(
+                                                    "flt-nsfw",
+                                                    "NSFW (18+)",
+                                                    "Dedicated adult-only sources",
+                                                    cf.nsfw,
+                                                    Box::new(|this, _| this.content_filter.nsfw = !this.content_filter.nsfw),
+                                                )),
+                                        ),
+                                )
+                                .child(
+                                    div()
+                                        .p(u(14.0))
+                                        .rounded(u(crate::R_MD))
+                                        .bg(crate::rgb(CLR_BG))
+                                        .flex()
+                                        .flex_col()
+                                        .gap(u(10.0))
+                                        .child(
+                                            div()
+                                                .flex()
+                                                .items_center()
+                                                .justify_between()
+                                                .child(
+                                                    div()
+                                                        .font_family(crate::fonts::mono())
+                                                        .text_size(u(10.5))
+                                                        .text_color(crate::rgb(CLR_MUTED))
+                                                        .child("LANGUAGES"),
+                                                )
+                                                .when(!self.lang_filters.is_empty(), |d| {
+                                                    d.child(
+                                                        chip("flt-lang-clear", "Clear", false).on_click(
+                                                            cx.listener(|this, _, _, cx| {
+                                                                this.lang_filters.clear();
+                                                                cx.notify();
+                                                            }),
+                                                        ),
+                                                    )
+                                                }),
+                                        )
+                                        .child(if lang_chips.is_empty() {
+                                            div()
+                                                .text_size(u(13.0))
+                                                .text_color(crate::rgb(CLR_MUTED))
+                                                .child("Add a repository first to see available languages.")
+                                                .into_any_element()
+                                        } else {
+                                            div()
+                                                .flex()
+                                                .flex_wrap()
+                                                .gap(u(6.0))
+                                                .children(lang_chips)
+                                                .into_any_element()
+                                        }),
+                                ),
+                        ),
+                )
+                .into_any_element(),
+        )
+    }
+
+    fn render_repos_tab(&mut self, cx: &mut Context<Self>) -> AnyElement {
+        let repos = self.store.read(cx).repos().to_vec();
+        let errors = self.registry.read(cx).index_errors.clone();
+
+        let repo_rows: Vec<AnyElement> = repos
+            .into_iter()
+            .map(|repo| {
+                let repo_url = repo.url.clone();
+                let err_msg = errors
+                    .iter()
+                    .find(|e| e.starts_with(&format!("{}: ", repo.name)))
+                    .cloned();
+                let key_prefix = &repo.key[..repo.key.len().min(16)];
+
+                div()
+                    .p(u(16.0))
+                    .rounded(u(crate::R_LG))
+                    .bg(crate::rgb(CLR_SURFACE))
+                    .flex()
+                    .items_center()
+                    .gap_4()
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .flex()
+                            .flex_col()
+                            .gap(u(3.0))
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_baseline()
+                                    .gap_3()
+                                    .child(
+                                        div()
+                                            .text_size(u(15.0))
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(crate::rgb(CLR_TEXT))
+                                            .child(repo.name),
+                                    )
+                                    .child(
+                                        div()
+                                            .min_w_0()
+                                            .truncate()
+                                            .font_family(crate::fonts::mono())
+                                            .text_size(u(11.5))
+                                            .text_color(crate::rgb(CLR_MUTED))
+                                            .child(repo.url.trim_end_matches("/index.json").to_string()),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .font_family(crate::fonts::mono())
+                                    .text_size(u(11.5))
+                                    .text_color(crate::rgb(CLR_FAINT))
+                                    .child(format!("signed by {key_prefix}…")),
+                            )
+                            .children(err_msg.map(|msg| {
+                                div()
+                                    .text_size(u(12.5))
+                                    .text_color(crate::rgb(crate::DANGER))
+                                    .child(msg)
+                            })),
+                    )
+                    .child(
+                        chip_button(SharedString::from(format!("rm-repo-{repo_url}")), "Remove", false)
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                let target = repo_url.clone();
+                                this.store.update(cx, |s, cx| s.unregister_repo(&target, cx));
+                                this.reload_repos(cx);
+                            })),
+                    )
+                    .into_any_element()
+            })
+            .collect();
+
+        div()
+            .id("repos-scroll")
+            .flex_1()
+            .min_h_0()
+            .overflow_y_scroll()
+            .flex()
+            .flex_col()
+            .gap(u(16.0))
+            .pb(u(24.0))
+            .child(
+                div()
+                    .p(u(18.0))
+                    .rounded(u(crate::R_LG))
+                    .bg(crate::rgb(CLR_SURFACE))
+                    .flex()
+                    .flex_col()
+                    .gap(u(10.0))
+                    .child(
+                        div()
+                            .text_size(u(15.0))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(crate::rgb(CLR_TEXT))
+                            .child("Add Extension Repository"),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_3()
+                            .child(div().flex_1().child(self.repo_input.clone()))
+                            .child(if self.adding_repo {
+                                chip_button("add-repo", "Adding…", false).opacity(0.6)
+                            } else {
+                                chip_button("add-repo", "Add repo", true)
+                                    .on_click(cx.listener(|this, _, _, cx| this.submit_repo(cx)))
+                            }),
+                    )
+                    .child(
+                        div()
+                            .text_size(u(12.5))
+                            .text_color(crate::rgb(if self.repo_err.is_some() {
+                                crate::DANGER
+                            } else {
+                                CLR_MUTED
+                            }))
+                            .child(self.repo_err.clone().unwrap_or_else(|| {
+                                "Kuroha only installs extensions signed with the key a repo had when you added it.".into()
+                            })),
+                    ),
+            )
+            .child(div().flex().flex_col().gap(u(8.0)).children(repo_rows))
+            .into_any_element()
+    }
+
+    fn sync_index_cache(&mut self, cx: &App) {
+        let index_opt = self.registry.read(cx).index.clone();
+        let next_sig = index_opt
+            .as_ref()
+            .map(|idx| (Arc::as_ptr(idx) as usize, idx.len()));
+        if self.index_sig == next_sig {
+            return;
+        }
+
+        self.index_sig = next_sig;
+        self.revision += 1;
+
+        if let Some(index) = index_opt.as_deref() {
+            self.index_total = index.len();
+            self.expanded_exts = index.iter().flat_map(ExtBundle::rows).collect();
+            self.known_pkgs = index.iter().map(|e| e.pkg.clone()).collect();
+
+            let mut counts: HashMap<&str, usize> = HashMap::new();
+            for lang in self
+                .expanded_exts
+                .iter()
+                .flat_map(|e| e.langs.iter())
+                .filter(|l| *l != "all")
+            {
+                *counts.entry(lang.as_str()).or_default() += 1;
+            }
+            let mut ranked: Vec<(&str, usize)> = counts.into_iter().collect();
+            ranked.sort_by_key(|(l, n)| (std::cmp::Reverse(*n), *l));
+            self.lang_counts = ranked
+                .into_iter()
+                .map(|(l, n)| (l.to_string(), n))
+                .collect();
+        } else {
+            self.index_total = 0;
+            self.expanded_exts.clear();
+            self.known_pkgs.clear();
+            self.lang_counts.clear();
+        }
+    }
+
+    fn rebuild_filtered_lists(&mut self, query: String, cx: &App) {
+        let lang_vec: Vec<String> = self.lang_filters.iter().cloned().collect();
+        let sig = (self.revision, query, lang_vec, self.content_filter);
+        if self.built_sig.as_ref() == Some(&sig) {
+            return;
+        }
+
+        let reg = self.registry.read(cx);
+        let store = self.store.read(cx);
+
+        let is_active = |e: &ExtBundle| {
+            reg.installed.contains(&e.pkg)
+                && e.site.as_ref().is_none_or(|site| {
+                    store
+                        .sites(&e.pkg)
+                        .is_none_or(|enabled| enabled.contains(site))
+                })
+        };
+
+        let query_str = &sig.1;
+        let matches_query = |e: &ExtBundle| {
+            query_str.is_empty() || e.name.to_lowercase().contains(query_str)
+        };
+        let matches_langs = |e: &ExtBundle| {
+            self.lang_filters.is_empty()
+                || e.langs
+                    .iter()
+                    .any(|x| x == "all" || self.lang_filters.contains(x))
+        };
+
+        self.installed_exts.clear();
+        self.available_exts.clear();
+
+        for ext in &self.expanded_exts {
+            if is_active(ext) {
+                if matches_query(ext) {
+                    self.installed_exts.push(ext.clone());
+                }
+            } else if matches_query(ext)
+                && matches_langs(ext)
+                && self.content_filter.matches(ext)
+            {
+                self.available_exts.push(ext.clone());
+            }
+        }
+
+        let mut orphans: Vec<&String> = reg
+            .installed
+            .iter()
+            .filter(|pkg| !self.known_pkgs.contains(*pkg))
+            .collect();
+        orphans.sort();
+        for pkg in orphans {
+            let name = reg
+                .sources
+                .iter()
+                .find(|s| &s.pkg == pkg)
+                .map_or_else(
+                    || pkg.rsplit('.').next().unwrap_or(pkg).to_string(),
+                    |s| s.name.clone(),
+                );
+            if query_str.is_empty() || name.to_lowercase().contains(query_str) {
+                let langs = reg.languages(pkg);
+                let ver = reg.versions.get(pkg).map_or("", |v| v.as_str());
+                self.installed_exts
+                    .push(ExtBundle::orphan(pkg, &name, ver, langs));
+            }
+        }
+
+        self.built_sig = Some(sig);
+    }
+
+    fn render_active_filter_bar(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        if self.active_filter_count() == 0 {
+            return None;
+        }
+
+        let mut tags: Vec<AnyElement> = Vec::new();
+        let cf = self.content_filter;
+        if !cf.is_default() {
+            let mut active_ratings = Vec::new();
+            if cf.sfw {
+                active_ratings.push("SFW");
+            }
+            if cf.mixed {
+                active_ratings.push("Mixed");
+            }
+            if cf.nsfw {
+                active_ratings.push("NSFW");
+            }
+            let label = if active_ratings.is_empty() {
+                "Rating: None".to_string()
+            } else {
+                format!("Rating: {}", active_ratings.join(" + "))
+            };
+            tags.push(
+                chip("active-rating-tag", label, true)
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.filters_open = true;
+                        cx.notify();
+                    }))
+                    .into_any_element(),
+            );
+        }
+
+        for lang in &self.lang_filters {
+            let lang_rm = lang.clone();
+            tags.push(
+                chip(
+                    SharedString::from(format!("active-lang-{lang}")),
+                    format!("{lang} ×"),
+                    true,
+                )
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    this.lang_filters.remove(&lang_rm);
+                    cx.notify();
+                }))
+                .into_any_element(),
+            );
+        }
+
+        Some(
+            div()
+                .mb(u(12.0))
+                .px(u(12.0))
+                .py(u(8.0))
+                .rounded(u(crate::R_LG))
+                .bg(crate::rgb(CLR_SURFACE))
+                .flex()
+                .items_center()
+                .gap(u(8.0))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .flex()
+                        .flex_wrap()
+                        .items_center()
+                        .gap(u(6.0))
+                        .children(tags),
+                )
+                .child(
+                    chip("bar-edit-filters", "Edit filters", false).on_click(cx.listener(
+                        |this, _, _, cx| {
+                            this.filters_open = true;
+                            cx.notify();
+                        },
+                    )),
+                )
+                .into_any_element(),
+        )
+    }
+}
+
+pub(crate) fn chip(
+    id: impl Into<gpui::ElementId>,
+    label: impl Into<SharedString>,
+    active: bool,
+) -> gpui::Stateful<gpui::Div> {
+    div()
+        .id(id)
+        .h(u(28.0))
+        .px(u(11.0))
+        .rounded(u(crate::R_MD))
+        .flex()
+        .items_center()
+        .flex_none()
+        .text_size(u(12.5))
+        .cursor_pointer()
+        .when(active, |d| {
+            d.bg(crate::rgb(CLR_HOVER))
+                .text_color(crate::rgb(CLR_ACCENT_FG))
+                .font_weight(FontWeight::SEMIBOLD)
+        })
+        .when(!active, |d| {
+            d.text_color(crate::rgb(CLR_MUTED))
+                .hover(|s| s.bg(crate::rgb(CLR_HOVER)).text_color(crate::rgb(CLR_TEXT)))
+        })
+        .child(label.into())
+}
+
+pub fn chip_button(
+    id: impl Into<gpui::ElementId>,
+    label: impl Into<SharedString>,
+    primary: bool,
+) -> gpui::Stateful<gpui::Div> {
+    div()
+        .id(id)
+        .h(u(32.0))
+        .px(u(14.0))
+        .flex_none()
+        .rounded(u(crate::R_MD))
+        .flex()
+        .items_center()
+        .text_size(u(13.0))
+        .cursor_pointer()
+        .when(primary, |d| {
+            d.bg(crate::rgb(CLR_ACCENT))
+                .text_color(crate::rgb(ON_ACCENT))
+                .font_weight(FontWeight::SEMIBOLD)
+        })
+        .when(!primary, |d| {
+            d.bg(crate::rgb(CLR_HOVER))
+                .text_color(crate::rgb(CLR_TEXT))
+                .hover(|s| s.bg(crate::rgb(CLR_LINE)))
+        })
+        .child(label.into())
+}
+
+fn ext_key(e: &ExtBundle) -> String {
+    format!("{}-{}", e.pkg, e.site.as_deref().unwrap_or(""))
+}
+
+impl Render for ExtensionCatalog {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if self.last_zoom != crate::ui_scale() {
+            self.last_zoom = crate::ui_scale();
+            self.browse_list.remeasure();
+            self.installed_list.remeasure();
+        }
+
+        let query = self.search.read(cx).text.trim().to_lowercase();
+        self.sync_index_cache(cx);
+        self.rebuild_filtered_lists(query, cx);
+
+        let pane_w = (crate::main_pane_width(window) / crate::ui_scale()
+            - 2.0 * crate::PAGE_PAD
+            - RAIL_W
+            - RAIL_GAP)
+            .max(CARD_MIN_W);
+        self.cols = ((pane_w + GRID_GAP) / (CARD_MIN_W + GRID_GAP))
+            .floor()
+            .clamp(1.0, 4.0) as usize;
+
+        let browse_rows = self.available_exts.len().div_ceil(self.cols);
+        if browse_rows != self.browse_list.item_count() {
+            self.browse_list.reset(browse_rows);
+        }
+        if self.installed_exts.len() != self.installed_list.item_count() {
+            self.installed_list.reset(self.installed_exts.len());
+        }
+
+        let repo_count = self.store.read(cx).repos().len();
+        let subtitle = match repo_count {
+            0 => format!("{} installed · 0 repositories", self.installed_exts.len()),
+            1 => format!(
+                "{} installed · {} in 1 repository",
+                self.installed_exts.len(),
+                self.index_total
+            ),
+            n => format!(
+                "{} installed · {} across {n} repositories",
+                self.installed_exts.len(),
+                self.index_total
+            ),
+        };
+
+        let filter_count = self.active_filter_count();
+        let rail_items: [(ExtTab, &'static str, &'static str, Option<usize>); 3] = [
+            (ExtTab::Installed, "icons/package-check.svg", "Installed", Some(self.installed_exts.len())),
+            (ExtTab::Browse, "icons/compass.svg", "Browse", Some(self.available_exts.len())),
+            (ExtTab::Repos, "icons/server.svg", "Repositories", Some(repo_count)),
+        ];
+
+        let nav_rail = div()
+            .w(u(RAIL_W))
+            .flex_none()
+            .flex()
+            .flex_col()
+            .gap(u(4.0))
+            .children(rail_items.into_iter().map(|(tab, icon, label, badge)| {
+                let active = self.active_tab == tab;
+                div()
+                    .id(SharedString::from(format!("ext-tab-{label}")))
+                    .relative()
+                    .h(u(40.0))
+                    .px(u(12.0))
+                    .rounded(u(crate::R_MD))
+                    .flex()
+                    .items_center()
+                    .gap(u(11.0))
+                    .cursor_pointer()
+                    .text_color(crate::rgb(if active { CLR_TEXT } else { CLR_MUTED }))
+                    .when(active, |d| {
+                        d.bg(crate::rgb(CLR_HOVER))
+                            .font_weight(FontWeight::MEDIUM)
+                            .child(
+                                div()
+                                    .absolute()
+                                    .left_0()
+                                    .top(u(8.0))
+                                    .bottom(u(8.0))
+                                    .w(u(2.5))
+                                    .rounded_r(u(1.0))
+                                    .bg(crate::rgb(CLR_ACCENT)),
+                            )
+                    })
+                    .hover(|s| s.bg(crate::rgb(CLR_HOVER)).text_color(crate::rgb(CLR_TEXT)))
+                    .child(
+                        gpui::svg()
+                            .path(icon)
+                            .flex_none()
+                            .size(u(17.0))
+                            .text_color(crate::rgb(if active { CLR_TEXT } else { CLR_MUTED })),
+                    )
+                    .child(div().flex_1().text_size(u(14.5)).child(label))
+                    .when_some(badge, |d, n| {
+                        d.child(
+                            div()
+                                .font_family(crate::fonts::mono())
+                                .text_size(u(11.5))
+                                .text_color(crate::rgb(if active { CLR_ACCENT_FG } else { CLR_FAINT }))
+                                .child(format!("{n}")),
+                        )
+                    })
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.active_tab = tab;
+                        cx.notify();
+                    }))
+            }))
+            .when(filter_count > 0, |d| {
+                d.child(
+                    div()
+                        .mt(u(10.0))
+                        .pt(u(10.0))
+                        .border_t_1()
+                        .border_color(crate::rgb(CLR_RULE))
+                        .child(
+                            div()
+                                .id("rail-clear-filters")
+                                .h(u(34.0))
+                                .px(u(12.0))
+                                .rounded(u(crate::R_MD))
+                                .flex()
+                                .items_center()
+                                .justify_between()
+                                .cursor_pointer()
+                                .text_size(u(13.0))
+                                .text_color(crate::rgb(CLR_MUTED))
+                                .hover(|s| s.bg(crate::rgb(CLR_HOVER)).text_color(crate::rgb(CLR_TEXT)))
+                                .child("Reset filters")
+                                .child(
+                                    div()
+                                        .font_family(crate::fonts::mono())
+                                        .text_size(u(11.0))
+                                        .text_color(crate::rgb(CLR_ACCENT_FG))
+                                        .child(format!("{filter_count}")),
+                                )
+                                .on_click(cx.listener(|this, _, _, cx| this.reset_filters(cx))),
+                        ),
+                )
+            });
+
+        let entity = cx.entity();
+        let main_pane: AnyElement = match self.active_tab {
+            ExtTab::Installed => {
+                if self.installed_exts.is_empty() {
+                    div()
+                        .flex_1()
+                        .p(u(32.0))
+                        .rounded(u(crate::R_LG))
+                        .bg(crate::rgb(CLR_SURFACE))
+                        .flex()
+                        .flex_col()
+                        .items_start()
+                        .gap(u(12.0))
+                        .child(
+                            div()
+                                .text_size(u(15.0))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(crate::rgb(CLR_TEXT))
+                                .child("No extensions installed"),
+                        )
+                        .child(
+                            div()
+                                .text_size(u(13.0))
+                                .text_color(crate::rgb(CLR_MUTED))
+                                .child("Install sources from the Browse catalog or add a repository first."),
+                        )
+                        .child(
+                            chip_button("empty-go-browse", "Browse catalog", true).on_click(
+                                cx.listener(|this, _, _, cx| {
+                                    this.active_tab = ExtTab::Browse;
+                                    cx.notify();
+                                }),
+                            ),
+                        )
+                        .into_any_element()
+                } else {
+                    div()
+                        .flex_1()
+                        .min_h_0()
+                        .child(
+                            list(self.installed_list.clone(), move |ix, _, cx| {
+                                entity.update(cx, |this, cx| this.render_installed_row(ix, cx))
+                            })
+                            .size_full(),
+                        )
+                        .into_any_element()
+                }
+            }
+            ExtTab::Browse => {
+                let active_bar = self.render_active_filter_bar(cx);
+                let body: AnyElement = if self.available_exts.is_empty() {
+                    let empty_msg = if repo_count == 0 {
+                        "Add a repository in the Repositories tab to browse extensions."
+                    } else {
+                        "No extensions match your current search and filters."
+                    };
+                    div()
+                        .p(u(28.0))
+                        .rounded(u(crate::R_LG))
+                        .bg(crate::rgb(CLR_SURFACE))
+                        .flex()
+                        .flex_col()
+                        .items_start()
+                        .gap(u(12.0))
+                        .child(
+                            div()
+                                .text_size(u(14.0))
+                                .text_color(crate::rgb(CLR_MUTED))
+                                .child(empty_msg),
+                        )
+                        .when(repo_count == 0, |d| {
+                            d.child(
+                                chip_button("empty-go-repos", "Open Repositories", true).on_click(
+                                    cx.listener(|this, _, _, cx| {
+                                        this.active_tab = ExtTab::Repos;
+                                        cx.notify();
+                                    }),
+                                ),
+                            )
+                        })
+                        .when(repo_count > 0 && filter_count > 0, |d| {
+                            d.child(
+                                chip_button("empty-reset-flt", "Reset filters", true)
+                                    .on_click(cx.listener(|this, _, _, cx| this.reset_filters(cx))),
+                            )
+                        })
+                        .into_any_element()
+                } else {
+                    div()
+                        .flex_1()
+                        .min_h_0()
+                        .child(
+                            list(self.browse_list.clone(), move |ix, _, cx| {
+                                entity.update(cx, |this, cx| this.render_browse_grid_row(ix, cx))
+                            })
+                            .size_full(),
+                        )
+                        .into_any_element()
+                };
+
+                div()
+                    .flex_1()
+                    .min_h_0()
+                    .flex()
+                    .flex_col()
+                    .children(active_bar)
+                    .child(body)
+                    .into_any_element()
+            }
+            ExtTab::Repos => self.render_repos_tab(cx),
+        };
+
+        let filter_label = if filter_count > 0 {
+            format!("Filters · {filter_count}")
+        } else {
+            "Filters".to_string()
+        };
+        let trailing = if matches!(self.active_tab, ExtTab::Browse | ExtTab::Installed) {
+            vec![
+                div().w(u(280.0)).child(self.search.clone()).into_any_element(),
+                chip_button("ext-open-filters", filter_label, filter_count > 0)
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.filters_open = true;
+                        cx.notify();
+                    }))
+                    .into_any_element(),
+            ]
+        } else {
+            Vec::new()
+        };
+
+        let filters_modal = self.render_filters_modal(cx);
+        div()
+            .relative()
+            .size_full()
+            .child(
+                crate::screen_frame("extensions")
+                    .relative()
+                    .child(crate::screen_banner("Extensions", subtitle, trailing))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_h_0()
+                            .flex()
+                            .gap(u(RAIL_GAP))
+                            .child(nav_rail)
+                            .child(div().flex_1().min_w_0().min_h_0().flex().flex_col().child(main_pane)),
+                    )
+                    .children(self.settings_sheet.as_ref().map(|(view, _)| view.clone())),
+            )
+            .children(filters_modal)
+    }
+}
