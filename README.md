@@ -4,6 +4,8 @@ Kuroha is a native desktop manga, manhwa, and manhua reader built with Rust and 
 
 Designed as the desktop counterpart to [Kuroha for Android](https://github.com/xrnix/Kuroha).
 
+> **Beta Notice:** Kuroha Desktop is currently in **beta** (`v0.8.0`). Core reading, library, offline downloads, and extension workflows are in place, though you may still run into rough edges, visual quirks, or source-specific bugs while things are actively polished. If something breaks, please open an issue on [GitHub Issues](https://github.com/xrnix/Kuroha-desktop/issues).
+
 ---
 
 ## Highlights
@@ -114,7 +116,7 @@ cargo test --workspace
 | Generic Name | Manga Reader |
 | Package ID | `kuroha.xrnix.app` |
 | Install Directory | `Kuroha` |
-| Current Release | `v0.8.0` |
+| Current Release | `v0.8.0` (Beta) — see [CHANGELOG.md](CHANGELOG.md) |
 
 ---
 
