@@ -1073,6 +1073,8 @@ mod tests {
             track_links: vec![track(1), track(2)],
             per_chapter_marks: false,
             cleared_ts: 13,
+            bookmarked: false,
+            read_later: false,
         };
         Data {
             series: vec![series],

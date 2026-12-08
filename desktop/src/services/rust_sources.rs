@@ -8,9 +8,9 @@ use kuroha_sources::{ConfiguredSource, MangaSource, SourceRegistry};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, HashMap};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, RwLock};
+use std::sync::{Arc, Mutex, OnceLock, RwLock};
 use std::time::Duration;
 
 /// Pinned Ed25519 public key used to verify user-supplied activation index links.
@@ -20,29 +20,55 @@ pub const RUST_PKG_PREFIX: &str = "kuroha.rust.";
 pub const RUST_SOURCE_PREFIX: &str = "rs:";
 pub const RUST_REPO_KEY: &str = "kuroha-rust";
 
+fn catalog_http_agent() -> &'static ureq::Agent {
+    static AGENT: OnceLock<ureq::Agent> = OnceLock::new();
+    AGENT.get_or_init(|| {
+        ureq::Agent::config_builder()
+            .timeout_connect(Some(Duration::from_secs(10)))
+            .timeout_global(Some(Duration::from_secs(30)))
+            .build()
+            .new_agent()
+    })
+}
+
 fn fetch_catalog_text(url: &str, timeout_secs: u64) -> Result<String, String> {
-    let agent = ureq::Agent::config_builder()
+    if !url.starts_with("https://") && !url.starts_with("http://") {
+        return Err("fetch catalog failed: URL must start with http:// or https://".into());
+    }
+    let mut resp = catalog_http_agent()
+        .get(url)
+        .config()
         .timeout_global(Some(Duration::from_secs(timeout_secs)))
         .build()
-        .new_agent();
-    let mut resp = agent
-        .get(url)
         .header("User-Agent", "Kuroha-Desktop/0.8.1")
         .header("Accept-Encoding", "identity")
         .call()
         .map_err(|e| format!("fetch catalog failed: {e}"))?;
+    let content_encoding = resp
+        .headers()
+        .get("content-encoding")
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or_default()
+        .to_ascii_lowercase();
     let bytes = resp
         .body_mut()
         .with_config()
         .limit(64 * 1024 * 1024)
         .read_to_vec()
         .map_err(|e| format!("read catalog failed: {e}"))?;
-    let decoded = if bytes.starts_with(&[0x1f, 0x8b]) {
+    let decoded = if bytes.starts_with(&[0x1f, 0x8b]) || content_encoding.contains("gzip") {
         use std::io::Read;
         let mut gz = flate2::read::GzDecoder::new(bytes.as_slice());
         let mut out = Vec::new();
         gz.read_to_end(&mut out)
             .map_err(|e| format!("gunzip catalog failed: {e}"))?;
+        out
+    } else if content_encoding.contains("deflate") {
+        use std::io::Read;
+        let mut dec = flate2::read::ZlibDecoder::new(bytes.as_slice());
+        let mut out = Vec::new();
+        dec.read_to_end(&mut out)
+            .map_err(|e| format!("inflate catalog failed: {e}"))?;
         out
     } else {
         bytes
@@ -50,18 +76,26 @@ fn fetch_catalog_text(url: &str, timeout_secs: u64) -> Result<String, String> {
     String::from_utf8(decoded).map_err(|e| format!("catalog is not valid UTF-8: {e}"))
 }
 
+fn url_path_ends_with_pb(url: &str) -> bool {
+    let without_query = url.split(['?', '#']).next().unwrap_or(url);
+    without_query
+        .rsplit('/')
+        .next()
+        .is_some_and(|leaf| leaf.to_ascii_lowercase().ends_with(".pb"))
+}
+
 /// Probe a user-supplied URL to see if it is an Ed25519-signed Kuroha Rust catalog (`SignedIndex`).
 /// Returns `Ok(Some((name, brand_count)))` if verified, `Ok(None)` if it's not a Rust signed index
 /// (so caller can fall back to Mihon/Keiyoushi repo registration), or `Err` if verification failed.
 pub fn probe_signed_repo(url: &str) -> Result<Option<(String, usize)>, String> {
     let target = url.trim();
-    if target.is_empty() {
+    if target.is_empty() || url_path_ends_with_pb(target) {
         return Ok(None);
     }
-    let body = match fetch_catalog_text(target, 20) {
-        Ok(b) => b,
-        Err(e) if e.starts_with("fetch catalog failed:") => return Ok(None),
-        Err(e) => return Err(e),
+    // Any transport, decompression, or non-UTF-8 error (e.g. binary/protobuf Mihon repos)
+    // simply means this URL is not a Kuroha signed JSON catalog — fall back to Mihon registration.
+    let Ok(body) = fetch_catalog_text(target, 20) else {
+        return Ok(None);
     };
     let Ok(val) = serde_json::from_str::<Value>(&body) else {
         return Ok(None);
@@ -135,10 +169,53 @@ pub struct RustSourceEngine {
     rt: Arc<tokio::runtime::Runtime>,
     registry: RwLock<Option<Arc<SourceRegistry>>>,
     brands: RwLock<Vec<BrandGroup>>,
+    brand_index: RwLock<HashMap<String, usize>>,
     brand_prefs: RwLock<HashMap<String, BrandPrefs>>,
     domain_uas: Mutex<HashMap<String, String>>,
+    domain_cookies: Mutex<HashMap<String, (String, String)>>,
     cache_dir: PathBuf,
     tmp_seq: AtomicU64,
+}
+
+fn build_brand_index(brands: &[BrandGroup]) -> HashMap<String, usize> {
+    let mut idx = HashMap::with_capacity(brands.len() * 2);
+    for (i, brand) in brands.iter().enumerate() {
+        idx.insert(brand.brand_id.clone(), i);
+        for v in &brand.variants {
+            idx.entry(v.id.clone()).or_insert(i);
+        }
+    }
+    idx
+}
+
+fn atomic_write(path: &Path, contents: &[u8]) -> std::io::Result<()> {
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    let tmp = path.with_extension(format!("tmp.{}", std::process::id()));
+    std::fs::write(&tmp, contents)?;
+    std::fs::rename(&tmp, path).or_else(|err| {
+        let _ = std::fs::remove_file(&tmp);
+        Err(err)
+    })
+}
+
+fn cleanup_stale_tmp_files(tmp_dir: PathBuf) {
+    let own_prefix = format!("img-{}-", std::process::id());
+    std::thread::spawn(move || {
+        let Ok(entries) = std::fs::read_dir(&tmp_dir) else {
+            return;
+        };
+        for entry in entries.flatten() {
+            let name = entry.file_name();
+            let Some(name_str) = name.to_str() else {
+                continue;
+            };
+            if name_str.starts_with("img-") && !name_str.starts_with(&own_prefix) {
+                let _ = std::fs::remove_file(entry.path());
+            }
+        }
+    });
 }
 
 impl RustSourceEngine {
@@ -151,14 +228,18 @@ impl RustSourceEngine {
             .build()
             .expect("build tokio runtime for kuroha-sources");
         let cache_dir = data_dir.join("rust-sources");
-        let _ = std::fs::create_dir_all(cache_dir.join("tmp"));
+        let tmp_dir = cache_dir.join("tmp");
+        let _ = std::fs::create_dir_all(&tmp_dir);
+        cleanup_stale_tmp_files(tmp_dir);
         let prefs = load_brand_prefs(&cache_dir);
         Self {
             rt: Arc::new(rt),
             registry: RwLock::new(None),
             brands: RwLock::new(Vec::new()),
+            brand_index: RwLock::new(HashMap::new()),
             brand_prefs: RwLock::new(prefs),
             domain_uas: Mutex::new(HashMap::new()),
+            domain_cookies: Mutex::new(HashMap::new()),
             cache_dir,
             tmp_seq: AtomicU64::new(1),
         }
@@ -169,8 +250,9 @@ impl RustSourceEngine {
     }
 
     pub fn clear(&self) {
-        *self.registry.write().unwrap() = None;
-        self.brands.write().unwrap().clear();
+        *self.registry.write().unwrap_or_else(|e| e.into_inner()) = None;
+        self.brands.write().unwrap_or_else(|e| e.into_inner()).clear();
+        self.brand_index.write().unwrap_or_else(|e| e.into_inner()).clear();
     }
 
     pub fn load_from_cache(&self) -> Result<Vec<BrandGroup>, String> {
@@ -194,23 +276,54 @@ impl RustSourceEngine {
             serde_json::from_str(raw).map_err(|e| format!("invalid signed index JSON: {e}"))?;
         let reg = SourceRegistry::from_signed_index(&signed, PINNED_PUBLIC_KEY_B64, 25)
             .map_err(|e| format!("Ed25519 verification failed: {e}"))?;
-        let grouped = group_into_brands(reg.configs());
-        if persist_cache {
-            let _ = std::fs::create_dir_all(&self.cache_dir);
-            let _ = std::fs::write(self.index_cache_path(), raw);
+        // Re-hydrate any previously solved Cloudflare clearances into the new HttpClient.
+        {
+            let cookies = self.domain_cookies.lock().unwrap_or_else(|e| e.into_inner());
+            let uas = self.domain_uas.lock().unwrap_or_else(|e| e.into_inner());
+            for (host, (url, cookie_header)) in cookies.iter() {
+                let ua = uas
+                    .get(host)
+                    .cloned()
+                    .unwrap_or_else(|| DEFAULT_BROWSER_UA.to_string());
+                reg.http_client()
+                    .set_domain_clearance(url, cookie_header.clone(), ua);
+            }
         }
-        *self.registry.write().unwrap() = Some(Arc::new(reg));
-        *self.brands.write().unwrap() = grouped.clone();
+        let grouped = group_into_brands(reg.configs());
+        let index = build_brand_index(&grouped);
+        if persist_cache {
+            let _ = atomic_write(&self.index_cache_path(), raw.as_bytes());
+        }
+        *self.registry.write().unwrap_or_else(|e| e.into_inner()) = Some(Arc::new(reg));
+        *self.brands.write().unwrap_or_else(|e| e.into_inner()) = grouped.clone();
+        *self.brand_index.write().unwrap_or_else(|e| e.into_inner()) = index;
         Ok(grouped)
     }
 
     pub fn brands(&self) -> Vec<BrandGroup> {
-        self.brands.read().unwrap().clone()
+        self.brands.read().unwrap_or_else(|e| e.into_inner()).clone()
     }
 
     pub fn set_user_agent(&self, url: &str, ua: String) {
         if let Some(host) = extract_host(url) {
-            self.domain_uas.lock().unwrap().insert(host, ua);
+            self.domain_uas
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .insert(host.clone(), ua.clone());
+            // If cookies were already set for this host before setUserAgent arrived,
+            // re-apply clearance so HttpClient uses the matching browser User-Agent.
+            let existing = self
+                .domain_cookies
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .get(&host)
+                .cloned();
+            if let Some((cookie_url, cookie_header)) = existing {
+                if let Some(reg) = self.registry.read().unwrap_or_else(|e| e.into_inner()).as_ref() {
+                    reg.http_client()
+                        .set_domain_clearance(&cookie_url, cookie_header, ua);
+                }
+            }
         }
     }
 
@@ -224,11 +337,21 @@ impl RustSourceEngine {
         if cookie_header.is_empty() {
             return;
         }
-        let ua = extract_host(url)
-            .and_then(|h| self.domain_uas.lock().unwrap().get(&h).cloned())
-            .unwrap_or_else(|| DEFAULT_BROWSER_UA.to_string());
-        if let Some(reg) = self.registry.read().unwrap().as_ref() {
-            reg.http_client().set_domain_clearance(url, cookie_header, ua);
+        if let Some(host) = extract_host(url) {
+            self.domain_cookies
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .insert(host.clone(), (url.to_string(), cookie_header.clone()));
+            let ua = self
+                .domain_uas
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .get(&host)
+                .cloned()
+                .unwrap_or_else(|| DEFAULT_BROWSER_UA.to_string());
+            if let Some(reg) = self.registry.read().unwrap_or_else(|e| e.into_inner()).as_ref() {
+                reg.http_client().set_domain_clearance(url, cookie_header, ua);
+            }
         }
     }
 
@@ -236,22 +359,19 @@ impl RustSourceEngine {
         let (brand_or_raw, lang) = parse_rust_source_id(source_field)
             .ok_or_else(|| BridgeError::Failed(format!("not a rust source: {source_field}")))?;
 
-        let brands = self.brands.read().unwrap();
-        let brand = brands
-            .iter()
-            .find(|b| b.brand_id == brand_or_raw)
-            .or_else(|| {
-                brands
-                    .iter()
-                    .find(|b| b.variants.iter().any(|v| v.id == brand_or_raw))
-            })
-            .cloned()
-            .ok_or_else(|| BridgeError::Failed(format!("Rust source not found: {brand_or_raw}")))?;
+        let brand = {
+            let brands = self.brands.read().unwrap_or_else(|e| e.into_inner());
+            let idx = self.brand_index.read().unwrap_or_else(|e| e.into_inner());
+            idx.get(brand_or_raw)
+                .and_then(|&i| brands.get(i))
+                .cloned()
+                .ok_or_else(|| BridgeError::Failed(format!("Rust source not found: {brand_or_raw}")))?
+        };
 
         let prefs = self
             .brand_prefs
             .read()
-            .unwrap()
+            .unwrap_or_else(|e| e.into_inner())
             .get(&brand.brand_id)
             .cloned()
             .unwrap_or_default();
@@ -294,7 +414,7 @@ impl RustSourceEngine {
             let prefs = self
                 .brand_prefs
                 .read()
-                .unwrap()
+                .unwrap_or_else(|e| e.into_inner())
                 .get(&brand.brand_id)
                 .cloned()
                 .unwrap_or_default();
@@ -335,7 +455,7 @@ impl RustSourceEngine {
             let key = params["key"].as_str().unwrap_or_default();
             let val = params["value"].as_str().unwrap_or_default().to_string();
             {
-                let mut guard = self.brand_prefs.write().unwrap();
+                let mut guard = self.brand_prefs.write().unwrap_or_else(|e| e.into_inner());
                 let entry = guard.entry(brand.brand_id.clone()).or_default();
                 match key {
                     "domain" => entry.domain = val,
@@ -351,7 +471,7 @@ impl RustSourceEngine {
         let reg = self
             .registry
             .read()
-            .unwrap()
+            .unwrap_or_else(|e| e.into_inner())
             .clone()
             .ok_or_else(|| BridgeError::Failed("No Kuroha Rust catalog loaded. Paste an activation link in Settings.".into()))?;
 
@@ -492,21 +612,20 @@ fn pick_brand_display_name(variants: &[SourceConfig]) -> String {
         .unwrap_or_else(|| variants[0].name.clone())
 }
 
-fn brand_prefs_path(cache_dir: &PathBuf) -> PathBuf {
+fn brand_prefs_path(cache_dir: &Path) -> PathBuf {
     cache_dir.join("brand_prefs.json")
 }
 
-fn load_brand_prefs(cache_dir: &PathBuf) -> HashMap<String, BrandPrefs> {
+fn load_brand_prefs(cache_dir: &Path) -> HashMap<String, BrandPrefs> {
     std::fs::read_to_string(brand_prefs_path(cache_dir))
         .ok()
         .and_then(|s| serde_json::from_str(&s).ok())
         .unwrap_or_default()
 }
 
-fn save_brand_prefs(cache_dir: &PathBuf, prefs: &HashMap<String, BrandPrefs>) {
-    let _ = std::fs::create_dir_all(cache_dir);
+fn save_brand_prefs(cache_dir: &Path, prefs: &HashMap<String, BrandPrefs>) {
     if let Ok(json) = serde_json::to_string_pretty(prefs) {
-        let _ = std::fs::write(brand_prefs_path(cache_dir), json);
+        let _ = atomic_write(&brand_prefs_path(cache_dir), json.as_bytes());
     }
 }
 
@@ -582,7 +701,10 @@ async fn dispatch_op(
                 if !seen_urls.insert(c.url.clone()) {
                     continue;
                 }
-                let num = c.number.or_else(|| extract_num_from_url(&c.url));
+                let num = c
+                    .number
+                    .filter(|n| n.is_finite() && *n >= 0.0)
+                    .or_else(|| extract_num_from_url(&c.url));
                 if let Some(n) = num {
                     let key = (n * 100.0).round() as i64;
                     if !seen_nums.insert(key) {
@@ -849,8 +971,13 @@ fn parse_date_ms(raw: Option<&str>) -> i64 {
     if let Ok(n) = s.parse::<i64>() {
         return if n > 10_000_000_000 { n } else { n * 1000 };
     }
-    // Parse ISO-8601 prefix YYYY-MM-DD
-    if s.len() >= 10 && s.as_bytes()[4] == b'-' && s.as_bytes()[7] == b'-' {
+    // Parse ISO-8601 prefix YYYY-MM-DD (guard ASCII to avoid UTF-8 char-boundary panics)
+    let bytes = s.as_bytes();
+    if bytes.len() >= 10
+        && bytes[..10].is_ascii()
+        && bytes[4] == b'-'
+        && bytes[7] == b'-'
+    {
         if let (Ok(y), Ok(m), Ok(d)) = (
             s[0..4].parse::<i64>(),
             s[5..7].parse::<i64>(),

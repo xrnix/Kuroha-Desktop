@@ -219,7 +219,16 @@ impl ExtensionCatalog {
                                 r.refresh_rust_catalog(cx);
                             });
                         } else {
-                            this.store.update(cx, |s, cx| s.register_repo(repo, cx));
+                            this.store.update(cx, |s, cx| {
+                                s.register_repo(repo, cx);
+                                s.mutate_prefs(cx, |p| {
+                                    if p.source_engine == crate::store::SourceEngineMode::RustOnly {
+                                        p.source_engine = crate::store::SourceEngineMode::Both;
+                                    }
+                                });
+                            });
+                            let mode = this.store.read(cx).prefs().source_engine;
+                            this.registry.update(cx, |r, cx| r.apply_engine_mode(mode, cx));
                             this.reload_repos(cx);
                         }
                         this.repo_input.update(cx, |i, _| i.text.clear());

@@ -592,7 +592,7 @@ mod dial_ctrl {
 use crate::{CLR_ACCENT, CLR_BG, CLR_FAINT, CLR_HOVER, CLR_LINE, CLR_MUTED, R_LG, R_SM, CLR_RULE, CLR_SURFACE, CLR_TEXT, u};
 use gpui::{
     Animation, AnimationExt as _, Context, EventEmitter, FocusHandle, InteractiveElement, IntoElement, KeyDownEvent,
-    ParentElement, Render, ScrollWheelEvent, StatefulInteractiveElement, Styled, Window, deferred, div, ease_out_quint,
+    ParentElement, Render, ScrollEvent, StatefulInteractiveElement, Styled, Window, deferred, div, ease_out_quint,
     prelude::FluentBuilder,
 };
 use std::cell::Cell;
@@ -811,7 +811,7 @@ impl WheelSelect {
         }
     }
 
-    fn on_wheel(&mut self, ev: &ScrollWheelEvent, _: &mut Window, cx: &mut Context<Self>) {
+    fn on_wheel(&mut self, ev: &ScrollEvent, _: &mut Window, cx: &mut Context<Self>) {
         if !matches!(self.state, ModalState::Open) {
             return;
         }
@@ -905,7 +905,7 @@ impl WheelSelect {
 
         let wheel = div()
             .id("dial-wheel")
-            .on_scroll_wheel(cx.listener(Self::on_wheel))
+            .on_scroll(cx.listener(Self::on_wheel))
             .flex()
             .flex_col()
             .children(slots);

@@ -5,7 +5,7 @@ use crate::covers::{CARD_COVER_H, CoverSource, CoverStore, TILE_W, cover};
 use crate::images::TextureCache;
 use crate::registry::ExtensionRegistry;
 use crate::store::{ContentArea, LibraryEntry, LibraryStore, ago, epoch_ms};
-use crate::{CLR_ACCENT, CLR_BG, CLR_FAINT, CLR_LINE, CLR_MUTED, CLR_RULE, CLR_SURFACE, CLR_TEXT, R_MD, R_SM, R_XS, SourceHandle, pill, u};
+use crate::{CLR_ACCENT, CLR_BG, CLR_FAINT, CLR_LINE, CLR_MUTED, CLR_RULE, CLR_SURFACE, CLR_TEXT, R_MD, R_XS, SourceHandle, pill, u};
 use gpui::{
     AnyElement, Context, Entity, EventEmitter, FontWeight,
     InteractiveElement, IntoElement, ListAlignment, ListState, ParentElement, PathBuilder,
@@ -1837,8 +1837,16 @@ fn format_day_heading(ms: i64) -> String {
         "JAN", "FEB", "MAR", "APR", "MAY", "JUN", "JUL", "AUG", "SEP", "OCT", "NOV", "DEC",
     ];
     let format_iso_date = crate::manga::format_iso_date(ms);
-    let month_ix = format_iso_date[5..7].parse::<usize>().unwrap_or(1).saturating_sub(1);
-    let day_num = format_iso_date[8..10].trim_start_matches('0');
+    let month_ix = format_iso_date
+        .get(5..7)
+        .and_then(|s| s.parse::<usize>().ok())
+        .unwrap_or(1)
+        .saturating_sub(1)
+        .min(11);
+    let day_num = format_iso_date
+        .get(8..10)
+        .map(|s| s.trim_start_matches('0'))
+        .unwrap_or("1");
     let weekday = WEEKDAYS[ms.div_euclid(DAY_MS).rem_euclid(7) as usize];
     format!("{weekday} {day_num} {}", MONTH_TAGS[month_ix])
 }

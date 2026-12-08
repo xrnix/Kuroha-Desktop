@@ -288,8 +288,16 @@ fn format_day_heading(ms: i64, now: i64) -> String {
     if target == crate::manga::format_iso_date(now - 86_400_000) {
         return "YESTERDAY".into();
     }
-    let m_idx = target[5..7].parse::<usize>().unwrap_or(1).saturating_sub(1);
-    let dom = target[8..10].trim_start_matches('0');
+    let m_idx = target
+        .get(5..7)
+        .and_then(|s| s.parse::<usize>().ok())
+        .unwrap_or(1)
+        .saturating_sub(1)
+        .min(11);
+    let dom = target
+        .get(8..10)
+        .map(|s| s.trim_start_matches('0'))
+        .unwrap_or("1");
     let dow = WEEKDAY_TAGS[ms.div_euclid(86_400_000).rem_euclid(7) as usize];
     format!("{dow} {dom} {}", MONTH_TAGS[m_idx])
 }

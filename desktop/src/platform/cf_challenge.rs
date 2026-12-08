@@ -294,11 +294,11 @@ impl HealthProbe {
                 }
 
                 let raw_cookies = jar.iter().map(|c| c.to_string()).collect();
-                let synced = host.push_host_cookies(&url, raw_cookies).await.is_ok()
-                    && host
-                        .call("setUserAgent", serde_json::json!({ "url": url, "userAgent": effective_ua }))
-                        .await
-                        .is_ok();
+                let synced = host
+                    .call("setUserAgent", serde_json::json!({ "url": url, "userAgent": effective_ua }))
+                    .await
+                    .is_ok()
+                    && host.push_host_cookies(&url, raw_cookies).await.is_ok();
                 if let Some(tx) = waiter.take() {
                     let _ = tx.send(synced);
                 }

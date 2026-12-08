@@ -138,23 +138,23 @@ impl JvmBridge {
     }
 
     pub fn rust_engine(&self) -> Option<Arc<RustSourceEngine>> {
-        self.rust.lock().unwrap().clone()
+        self.rust.lock().unwrap_or_else(|e| e.into_inner()).clone()
     }
 
     pub fn mode(&self) -> SourceEngineMode {
-        *self.mode.lock().unwrap()
+        *self.mode.lock().unwrap_or_else(|e| e.into_inner())
     }
 
     pub fn is_jvm_running(&self) -> bool {
-        self.jvm.lock().unwrap().is_some()
+        self.jvm.lock().unwrap_or_else(|e| e.into_inner()).is_some()
     }
 
     pub fn set_mode(&self, next: SourceEngineMode) -> Result<(), String> {
-        *self.mode.lock().unwrap() = next;
+        *self.mode.lock().unwrap_or_else(|e| e.into_inner()) = next;
 
         // Lazily spin up or completely tear down RustSourceEngine to free 100% of its RAM in JvmOnly mode.
         {
-            let mut rguard = self.rust.lock().unwrap();
+            let mut rguard = self.rust.lock().unwrap_or_else(|e| e.into_inner());
             if !next.uses_rust() {
                 if let Some(old_engine) = rguard.take() {
                     old_engine.clear();
@@ -165,7 +165,7 @@ impl JvmBridge {
             }
         }
 
-        let mut guard = self.jvm.lock().unwrap();
+        let mut guard = self.jvm.lock().unwrap_or_else(|e| e.into_inner());
         if !next.uses_jvm() {
             // Immediately terminate JVM process so it consumes 0 MB RAM.
             if let Some(proc_handle) = guard.take() {
@@ -230,16 +230,24 @@ impl JvmBridge {
 
         let (tx, rx) = oneshot::channel();
         {
-            let mut guard = self.jvm.lock().unwrap();
+            let mut guard = self.jvm.lock().unwrap_or_else(|e| e.into_inner());
             let Some(proc_handle) = guard.as_mut() else {
                 return Err(BridgeError::Failed(
                     "Android JVM extension engine is disabled (switch Source Engine in Settings)".into(),
                 ));
             };
-            proc_handle.pending.lock().unwrap().insert(req_id, tx);
+            proc_handle
+                .pending
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .insert(req_id, tx);
             let send_res = writeln!(proc_handle.stdin, "{params}").and_then(|_| proc_handle.stdin.flush());
             if let Err(err) = send_res {
-                proc_handle.pending.lock().unwrap().remove(&req_id);
+                proc_handle
+                    .pending
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .remove(&req_id);
                 return Err(BridgeError::Failed(format!("extension host is not running: {err}")));
             }
         }

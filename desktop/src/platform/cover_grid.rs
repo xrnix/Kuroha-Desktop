@@ -99,10 +99,15 @@ pub async fn enqueue_cover(
     let Some(dest) = disk_path else {
         return cx
             .background_executor()
-            .spawn(images::decode_img_file(
-                temp_file,
-                images::fill(COVER_DIMS.0, COVER_DIMS.1),
-            ))
+            .spawn(async move {
+                let res = images::decode_img_file(
+                    temp_file.clone(),
+                    images::fill(COVER_DIMS.0, COVER_DIMS.1),
+                )
+                .await;
+                let _ = std::fs::remove_file(&temp_file);
+                res
+            })
             .await;
     };
 
@@ -117,8 +122,13 @@ pub async fn enqueue_cover(
                         .or_else(|_| std::fs::copy(&temp_file, &dest).map(|_| ()))
                 });
             if moved.is_err() {
-                return images::decode_img_file(temp_file, images::fill(COVER_DIMS.0, COVER_DIMS.1))
-                    .await;
+                let res = images::decode_img_file(
+                    temp_file.clone(),
+                    images::fill(COVER_DIMS.0, COVER_DIMS.1),
+                )
+                .await;
+                let _ = std::fs::remove_file(&temp_file);
+                return res;
             }
             let _ = std::fs::remove_file(&temp_file);
             let raw = std::fs::read(&dest).map_err(|e| e.to_string())?;

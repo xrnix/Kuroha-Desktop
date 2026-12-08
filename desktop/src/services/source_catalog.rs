@@ -442,11 +442,15 @@ impl ExtensionRegistry {
 
     pub fn browsable(&self, store: &LibraryStore) -> Vec<CatalogSource> {
         let priority = &store.prefs().source_order;
+        let mut active_langs_by_pkg: HashMap<&str, Vec<String>> = HashMap::new();
         let mut visible: Vec<CatalogSource> = self
             .sources
             .iter()
             .filter(|entry| {
-                self.active_lang_codes(&entry.pkg, store).contains(&entry.lang)
+                let langs = active_langs_by_pkg
+                    .entry(entry.pkg.as_str())
+                    .or_insert_with(|| self.active_lang_codes(&entry.pkg, store));
+                langs.contains(&entry.lang)
                     && store
                         .sites(&entry.pkg)
                         .is_none_or(|allowed| allowed.contains(&extensions::extract_site_label(&entry.name)))
@@ -571,9 +575,16 @@ impl ExtensionRegistry {
 
     pub fn uninstall(&mut self, pkg: &str, cx: &mut Context<Self>) {
         if let Some(brand_id) = strip_rust_pkg(pkg).map(str::to_string) {
+            let variant_ids: HashSet<String> = self
+                .rust_brands
+                .iter()
+                .find(|b| b.brand_id == brand_id)
+                .map(|b| b.variants.iter().map(|v| v.id.clone()).collect())
+                .unwrap_or_default();
             self.store.update(cx, |st, cx| {
                 st.mutate_prefs(cx, |p| {
-                    p.enabled_rust_sources.retain(|id| id != &brand_id);
+                    p.enabled_rust_sources
+                        .retain(|id| id != &brand_id && !variant_ids.contains(id));
                 });
             });
             self.sources.retain(|entry| entry.pkg != pkg);

@@ -411,10 +411,10 @@ async fn dispatch_with_challenge(
             .await;
         match solved {
             Some(Ok(res)) => {
-                let _ = bridge.push_host_cookies(&target_url, res.cookies).await;
                 let _ = bridge
                     .call("setUserAgent", json!({ "url": target_url, "userAgent": res.user_agent }))
                     .await;
+                let _ = bridge.push_host_cookies(&target_url, res.cookies).await;
                 match bridge.call(method, args.clone()).await {
                     Err(BridgeError::Challenge { .. }) => {
                         eprintln!("Solver cookies failed for {target_url}, falling back to webview");

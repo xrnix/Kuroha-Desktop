@@ -11,11 +11,12 @@ use flate2::Compression;
 use flate2::read::GzDecoder;
 use flate2::write::GzEncoder;
 use serde::{Deserialize, Serialize};
-use serde_json::{Value, json};
+use serde_json::json;
 use std::collections::{HashMap, HashSet};
 use std::io::{Read, Write};
 use std::net::TcpListener;
 use std::path::PathBuf;
+use std::sync::OnceLock;
 use std::time::{Duration, Instant};
 
 const AUTH_URL: &str = "https://accounts.google.com/o/oauth2/v2/auth";
@@ -45,7 +46,9 @@ pub struct GDriveContentFlags {
 #[derive(Clone, Debug)]
 pub struct GDriveAuthResult {
     pub email: String,
+    #[allow(dead_code)]
     pub name: String,
+    #[allow(dead_code)]
     pub refresh_token: String,
 }
 
@@ -251,11 +254,15 @@ struct UserInfo {
     name: Option<String>,
 }
 
-fn http_agent() -> ureq::Agent {
-    ureq::Agent::config_builder()
-        .timeout_global(Some(Duration::from_secs(45)))
-        .build()
-        .into()
+fn http_agent() -> &'static ureq::Agent {
+    static AGENT: OnceLock<ureq::Agent> = OnceLock::new();
+    AGENT.get_or_init(|| {
+        ureq::Agent::config_builder()
+            .timeout_connect(Some(Duration::from_secs(10)))
+            .timeout_global(Some(Duration::from_secs(45)))
+            .build()
+            .into()
+    })
 }
 
 fn read_json_body<T: serde::de::DeserializeOwned>(body: &mut ureq::Body) -> Result<T, String> {
@@ -304,7 +311,14 @@ fn token_fallback_path(data_dir: &std::path::Path) -> PathBuf {
 
 pub fn save_refresh_token(data_dir: &std::path::Path, token: &str) {
     if crate::services::os_keyring::set(KEYRING_SVC, KEYRING_ACCT, token).is_err() {
-        let _ = std::fs::write(token_fallback_path(data_dir), token);
+        let path = token_fallback_path(data_dir);
+        if std::fs::write(&path, token).is_ok() {
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let _ = std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600));
+            }
+        }
     }
 }
 
@@ -432,12 +446,23 @@ pub fn sign_in_interactive(
                 let n = stream.read(&mut buf).unwrap_or(0);
                 let req = String::from_utf8_lossy(&buf[..n]);
                 let first_line = req.lines().next().unwrap_or("");
+                let req_path = first_line.split_whitespace().nth(1).unwrap_or("");
+                if !req_path.starts_with("/callback") {
+                    let resp = "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+                    let _ = stream.write_all(resp.as_bytes());
+                    let _ = stream.flush();
+                    continue;
+                }
                 let params = parse_query_params(first_line);
 
                 let (status, html_msg, result) = if let Some(err) = params.get("error") {
+                    let safe_err = err
+                        .replace('&', "&amp;")
+                        .replace('<', "&lt;")
+                        .replace('>', "&gt;");
                     (
                         "400 Bad Request",
-                        format!("Google sign-in declined: {err}. You can close this tab."),
+                        format!("Google sign-in declined: {safe_err}. You can close this tab."),
                         Err(format!("Google sign-in declined: {err}")),
                     )
                 } else if params.get("state").map(|s| s.as_str()) != Some(state.as_str()) {
