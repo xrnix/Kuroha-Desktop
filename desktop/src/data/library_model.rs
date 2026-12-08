@@ -387,8 +387,70 @@ pub fn filter_visible_chapters(chapters: &[Value], hidden: &[String]) -> Vec<Val
         .collect()
 }
 
+#[derive(Serialize, Deserialize, Clone, Copy, PartialEq, Eq, Debug, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum SourceEngineMode {
+    #[default]
+    RustOnly,
+    JvmOnly,
+    Both,
+}
+
+impl SourceEngineMode {
+    pub fn uses_rust(self) -> bool {
+        matches!(self, Self::RustOnly | Self::Both)
+    }
+
+    pub fn uses_jvm(self) -> bool {
+        matches!(self, Self::JvmOnly | Self::Both)
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::RustOnly => "rust_only",
+            Self::JvmOnly => "jvm_only",
+            Self::Both => "both",
+        }
+    }
+
+    pub fn from_str(s: &str) -> Self {
+        match s {
+            "jvm_only" => Self::JvmOnly,
+            "both" => Self::Both,
+            _ => Self::RustOnly,
+        }
+    }
+}
+
+#[derive(Serialize, Deserialize, Clone, Copy, PartialEq, Eq, Debug, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum ReaderBg {
+    #[default]
+    Default,
+    Black,
+    Sepia,
+    White,
+}
+
+impl ReaderBg {
+    pub fn rgb(self) -> u32 {
+        match self {
+            Self::Default => crate::CLR_BG,
+            Self::Black => 0x000000,
+            Self::Sepia => 0xF2E7D3,
+            Self::White => 0xFAFAFA,
+        }
+    }
+}
+
 #[derive(Serialize, Deserialize, Default, Clone)]
 pub struct AppPrefs {
+    #[serde(default)]
+    pub source_engine: SourceEngineMode,
+    #[serde(default)]
+    pub rust_sources_url: String,
+    #[serde(default)]
+    pub enabled_rust_sources: Vec<String>,
     #[serde(default)]
     pub host_heap_mb: Option<u32>,
     #[serde(default)]
@@ -453,6 +515,40 @@ pub struct AppPrefs {
     pub download_slowdown: bool,
     #[serde(default)]
     pub incognito_nsfw: bool,
+    #[serde(default)]
+    pub incognito_mode: bool,
+    // Reader visual settings ported from Kuroha Android
+    #[serde(default)]
+    pub reader_bg: ReaderBg,
+    #[serde(default)]
+    pub reader_dim_percent: u8,
+    #[serde(default)]
+    pub reader_warm_tint: bool,
+    #[serde(default)]
+    pub webtoon_zoom_out: u8,
+    // Cross-platform Google Drive Sync (compatible with Kuroha Android schema v3)
+    #[serde(default)]
+    pub gdrive_client_id: String,
+    #[serde(default)]
+    pub gdrive_client_secret: String,
+    #[serde(default)]
+    pub gdrive_email: String,
+    #[serde(default)]
+    pub gdrive_device_id: String,
+    #[serde(default)]
+    pub gdrive_auto_sync_mins: u32,
+    #[serde(default = "default_true")]
+    pub gdrive_sync_favourites: bool,
+    #[serde(default = "default_true")]
+    pub gdrive_sync_history: bool,
+    #[serde(default = "default_true")]
+    pub gdrive_sync_categories: bool,
+    #[serde(default = "default_true")]
+    pub gdrive_sync_bookmarks: bool,
+    #[serde(default)]
+    pub gdrive_last_sync: i64,
+    #[serde(default)]
+    pub gdrive_merged_md5s: HashMap<String, String>,
 }
 
 fn default_true() -> bool {
@@ -561,6 +657,8 @@ pub struct LibraryStore {
     flush_running: bool,
     has_pending_writes: bool,
     pub sync_status: SyncState,
+    pub gdrive_status: SyncState,
+    pub gdrive_note: String,
     pub track_error: Option<String>,
     pub update: Option<crate::update::ReleaseInfo>,
     pub update_note: &'static str,
@@ -671,6 +769,7 @@ impl LibraryStore {
         for entry in &mut data.series {
             entry.normalize_read_marks();
         }
+        let gdrive_last_sync = data.prefs.gdrive_last_sync;
         Self {
             path,
             db: Arc::new(Mutex::new(handle)),
@@ -679,6 +778,12 @@ impl LibraryStore {
             flush_running: false,
             has_pending_writes: false,
             sync_status: SyncState::Idle,
+            gdrive_status: if gdrive_last_sync > 0 {
+                SyncState::Done(gdrive_last_sync)
+            } else {
+                SyncState::Idle
+            },
+            gdrive_note: String::new(),
             track_error: None,
             update: None,
             update_note: "",
@@ -1153,6 +1258,117 @@ impl LibraryStore {
         &self.data.prefs
     }
 
+    pub fn data_dir(&self) -> PathBuf {
+        self.path
+            .parent()
+            .map(|p| p.to_path_buf())
+            .unwrap_or_else(|| PathBuf::from("."))
+    }
+
+    pub fn reading_stats(&self) -> (usize, usize, usize, usize) {
+        let library_count = self.data.series.iter().filter(|s| s.pinned).count();
+        let chapters_read: usize = self
+            .data
+            .series
+            .iter()
+            .map(|s| s.marks.values().filter(|&&done| done).count())
+            .sum();
+        let history_count = self
+            .data
+            .series
+            .iter()
+            .filter(|s| s.progress.is_some())
+            .count();
+        let shelves_count = self.data.shelves.len();
+        (library_count, chapters_read, history_count, shelves_count)
+    }
+
+    pub fn prepare_gdrive_sync(
+        &mut self,
+        cx: &mut Context<Self>,
+    ) -> Option<(
+        String,
+        String,
+        String,
+        crate::data::gdrive_sync::GDriveContentFlags,
+        HashMap<String, String>,
+        HashMap<String, LibraryEntry>,
+        Vec<ShelfCategory>,
+        PathBuf,
+    )> {
+        if matches!(self.gdrive_status, SyncState::Syncing) {
+            return None;
+        }
+        if self.data.prefs.gdrive_device_id.is_empty() {
+            self.data.prefs.gdrive_device_id =
+                format!("desktop-{:x}-{:x}", epoch_ms(), std::process::id());
+        }
+        let cid = self.data.prefs.gdrive_client_id.clone();
+        let csec = self.data.prefs.gdrive_client_secret.clone();
+        let dev = self.data.prefs.gdrive_device_id.clone();
+        let flags = crate::data::gdrive_sync::GDriveContentFlags {
+            favourites: self.data.prefs.gdrive_sync_favourites,
+            history: self.data.prefs.gdrive_sync_history,
+            categories: self.data.prefs.gdrive_sync_categories,
+            bookmarks: self.data.prefs.gdrive_sync_bookmarks,
+        };
+        let md5s = self.data.prefs.gdrive_merged_md5s.clone();
+        let mut entry_map = HashMap::with_capacity(self.data.series.len());
+        for s in &self.data.series {
+            entry_map.insert(format!("{}::{}", s.source, s.url()), s.clone());
+        }
+        let cats = self.data.shelves.clone();
+        let dir = self.data_dir();
+        self.gdrive_status = SyncState::Syncing;
+        self.gdrive_note.clear();
+        cx.notify();
+        Some((cid, csec, dev, flags, md5s, entry_map, cats, dir))
+    }
+
+    pub fn finish_gdrive_sync(
+        &mut self,
+        res: Result<crate::data::gdrive_sync::RemoteMergePayload, String>,
+        cx: &mut Context<Self>,
+    ) {
+        match res {
+            Ok(payload) => {
+                let flags = crate::data::gdrive_sync::GDriveContentFlags {
+                    favourites: self.data.prefs.gdrive_sync_favourites,
+                    history: self.data.prefs.gdrive_sync_history,
+                    categories: self.data.prefs.gdrive_sync_categories,
+                    bookmarks: self.data.prefs.gdrive_sync_bookmarks,
+                };
+                let mut entry_map = HashMap::with_capacity(self.data.series.len());
+                for s in self.data.series.drain(..) {
+                    entry_map.insert(format!("{}::{}", s.source, s.url()), s);
+                }
+                let (merged_series, merged_cats) = crate::data::gdrive_sync::apply_replicas_to_library(
+                    &payload.replicas,
+                    &flags,
+                    &mut entry_map,
+                    &mut self.data.shelves,
+                );
+                self.data.series = entry_map.into_values().collect();
+                self.data.prefs.gdrive_merged_md5s = payload.outcome.merged_md5s;
+                self.data.prefs.gdrive_last_sync = payload.outcome.synced_at;
+                self.gdrive_status = SyncState::Done(payload.outcome.synced_at);
+                self.gdrive_note = format!(
+                    "Uploaded {} series · merged {} updates & {} categories from {} remote replica(s)",
+                    payload.outcome.uploaded_series,
+                    merged_series,
+                    merged_cats,
+                    payload.outcome.remote_replicas
+                );
+                self.queue_flush(cx);
+            }
+            Err(err) => {
+                self.gdrive_status = SyncState::Failed(err.clone());
+                self.gdrive_note = err;
+            }
+        }
+        cx.notify();
+    }
+
     pub fn mutate_prefs(&mut self, cx: &mut Context<Self>, f: impl FnOnce(&mut AppPrefs)) {
         f(&mut self.data.prefs);
         self.queue_flush(cx);
@@ -1202,6 +1418,18 @@ impl LibraryStore {
         cx.notify();
     }
 
+    pub fn flush_sync(&mut self) {
+        if !self.has_pending_writes {
+            return;
+        }
+        self.has_pending_writes = false;
+        let snapshot = self.data.clone();
+        let mut guard = self.db.lock().unwrap_or_else(|e| e.into_inner());
+        if let Err(err) = guard.save(snapshot) {
+            eprintln!("flush_sync save error: {err}");
+        }
+    }
+
     fn queue_flush(&mut self, cx: &mut Context<Self>) {
         self.has_pending_writes = true;
         if self.flush_running {
@@ -1243,6 +1471,12 @@ impl LibraryStore {
             }
         })
         .detach();
+    }
+}
+
+impl Drop for LibraryStore {
+    fn drop(&mut self) {
+        self.flush_sync();
     }
 }
 

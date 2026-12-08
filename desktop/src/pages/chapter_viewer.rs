@@ -669,6 +669,9 @@ impl ChapterReader {
     }
 
     fn persist_progress(&mut self, cx: &mut Context<Self>) {
+        if self.store.read(cx).prefs().incognito_mode {
+            return;
+        }
         let ch = &self.chapters[self.chapter_ix];
         let completed = !self.pages.is_empty() && self.page_ix + 1 >= self.pages.len();
         let progress = ReadCursor {
@@ -1096,11 +1099,17 @@ impl ChapterReader {
                 .child(format!("Page {}", ix + 1))
                 .into_any_element(),
         };
-        let show_gaps = self.store.read(cx).prefs().webtoon_gaps;
+        let (show_gaps, webtoon_zoom_out) = {
+            let p = self.store.read(cx).prefs();
+            (p.webtoon_gaps, p.webtoon_zoom_out)
+        };
         div()
             .w_full()
             .flex()
             .justify_center()
+            .when(webtoon_zoom_out > 0, |d| {
+                d.px(relative(webtoon_zoom_out as f32 / 200.0))
+            })
             .when(show_gaps, |d| d.pb(crate::u(12.0)))
             .child(content)
             .into_any_element()
@@ -1810,15 +1819,27 @@ impl Render for ChapterReader {
             }
         };
 
+        let (reader_bg_rgb, dim_pct, warm_tint) = {
+            let p = self.store.read(cx).prefs();
+            (p.reader_bg.rgb(), p.reader_dim_percent, p.reader_warm_tint)
+        };
+
         let mut root = div()
             .id("reader")
             .track_focus(&self.focus)
             .on_key_down(cx.listener(Self::handle_key))
             .size_full()
             .relative()
-            .bg(crate::rgb(CLR_BG))
+            .bg(crate::rgb(reader_bg_rgb))
             .text_color(crate::rgb(CLR_TEXT))
-            .child(stage);
+            .child(stage)
+            .when(warm_tint, |r| {
+                r.child(div().absolute().inset_0().bg(crate::rgba(0xFFC47824)))
+            })
+            .when(dim_pct > 0, |r| {
+                let alpha = ((dim_pct.min(70) as u32) * 255 / 100) & 0xFF;
+                r.child(div().absolute().inset_0().bg(crate::rgba(alpha)))
+            });
 
         if self.mode == Mode::Paged {
             root = root

@@ -39,6 +39,7 @@ impl SettingsTab {
 
 pub struct PreferencesView {
     store: Entity<LibraryStore>,
+    registry: Entity<crate::registry::ExtensionRegistry>,
     active_tab: usize,
     covers_cleared: bool,
     pages_cleared: bool,
@@ -47,6 +48,10 @@ pub struct PreferencesView {
     explore_reset: bool,
     sync_host: Entity<InputField>,
     sync_key: Entity<InputField>,
+    gdrive_client_id_input: Entity<InputField>,
+    gdrive_client_secret_input: Entity<InputField>,
+    gdrive_auth_busy: bool,
+    gdrive_msg: String,
     solver_input: Entity<InputField>,
     discord_app_input: Entity<InputField>,
     category_input: Entity<InputField>,
@@ -60,8 +65,13 @@ pub struct PreferencesView {
 }
 
 impl PreferencesView {
-    pub fn new(store: Entity<LibraryStore>, cx: &mut Context<Self>) -> Self {
+    pub fn new(
+        store: Entity<LibraryStore>,
+        registry: Entity<crate::registry::ExtensionRegistry>,
+        cx: &mut Context<Self>,
+    ) -> Self {
         cx.observe(&store, |_, _, cx| cx.notify()).detach();
+        cx.observe(&registry, |_, _, cx| cx.notify()).detach();
 
         let make_input = |placeholder: &str, initial: &str, cx: &mut Context<Self>| {
             let ph = placeholder.to_string();
@@ -121,8 +131,35 @@ impl PreferencesView {
 
 
 
+        let gdrive_cid = store.read(cx).prefs().gdrive_client_id.clone();
+        let gdrive_client_id_input = make_input(
+            "Google Desktop OAuth Client ID (same project as Kuroha Android)",
+            &gdrive_cid,
+            cx,
+        );
+        cx.observe(&gdrive_client_id_input, |this, input, cx| {
+            let val = input.read(cx).text.trim().to_string();
+            this.store.update(cx, |s, cx| {
+                s.mutate_prefs(cx, |p| p.gdrive_client_id = val.clone());
+            });
+        })
+        .detach();
+
+        let gdrive_csec = store.read(cx).prefs().gdrive_client_secret.clone();
+        let gdrive_client_secret_input =
+            make_input("Client Secret (optional for Desktop OAuth)", &gdrive_csec, cx);
+        gdrive_client_secret_input.update(cx, |i, _| i.secret = true);
+        cx.observe(&gdrive_client_secret_input, |this, input, cx| {
+            let val = input.read(cx).text.trim().to_string();
+            this.store.update(cx, |s, cx| {
+                s.mutate_prefs(cx, |p| p.gdrive_client_secret = val.clone());
+            });
+        })
+        .detach();
+
         Self {
             store,
+            registry,
             active_tab: 0,
             covers_cleared: false,
             pages_cleared: false,
@@ -131,6 +168,10 @@ impl PreferencesView {
             explore_reset: false,
             sync_host,
             sync_key,
+            gdrive_client_id_input,
+            gdrive_client_secret_input,
+            gdrive_auth_busy: false,
+            gdrive_msg: String::new(),
             solver_input,
             discord_app_input,
             category_input,
@@ -152,6 +193,143 @@ impl PreferencesView {
             cx.notify();
         });
         crate::sync::run(self.store.clone(), cx);
+    }
+
+    fn start_gdrive_signin(&mut self, cx: &mut Context<Self>) {
+        if self.gdrive_auth_busy {
+            return;
+        }
+        let cid = self.gdrive_client_id_input.read(cx).text.trim().to_string();
+        let csec = self.gdrive_client_secret_input.read(cx).text.trim().to_string();
+        let data_dir = self.store.read(cx).data_dir();
+        self.store.update(cx, |s, cx| {
+            s.mutate_prefs(cx, |p| {
+                p.gdrive_client_id = cid.clone();
+                p.gdrive_client_secret = csec.clone();
+            });
+        });
+        self.gdrive_auth_busy = true;
+        self.gdrive_msg = "Opening Google sign-in in your browser…".into();
+        cx.notify();
+
+        cx.spawn(async move |this, cx| {
+            let res = cx
+                .background_executor()
+                .spawn(async move {
+                    crate::data::gdrive_sync::sign_in_interactive(&cid, &csec, &data_dir)
+                })
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                this.gdrive_auth_busy = false;
+                match res {
+                    Ok(auth) => {
+                        this.gdrive_msg = format!("Connected as {}", auth.email);
+                        this.store.update(cx, |s, cx| {
+                            s.mutate_prefs(cx, |p| {
+                                if !p.gdrive_email.eq_ignore_ascii_case(&auth.email) {
+                                    p.gdrive_merged_md5s.clear();
+                                }
+                                p.gdrive_email = auth.email;
+                            });
+                        });
+                        this.trigger_gdrive_sync(cx);
+                    }
+                    Err(e) => {
+                        this.gdrive_msg = e;
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn trigger_gdrive_sync(&mut self, cx: &mut Context<Self>) {
+        let Some((cid, csec, dev, flags, md5s, entries, cats, dir)) =
+            self.store.update(cx, |s, cx| s.prepare_gdrive_sync(cx))
+        else {
+            return;
+        };
+        let store = self.store.clone();
+        cx.spawn(async move |_, cx| {
+            let res = cx
+                .background_executor()
+                .spawn(async move {
+                    crate::data::gdrive_sync::perform_sync(
+                        &cid, &csec, &dev, &flags, &md5s, &entries, &cats, &dir,
+                    )
+                })
+                .await;
+            let _ = store.update(cx, |s, cx| s.finish_gdrive_sync(res, cx));
+        })
+        .detach();
+    }
+
+    fn signout_gdrive(&mut self, cx: &mut Context<Self>) {
+        let (cid, csec, dir) = {
+            let s = self.store.read(cx);
+            let p = s.prefs();
+            (
+                p.gdrive_client_id.clone(),
+                p.gdrive_client_secret.clone(),
+                s.data_dir(),
+            )
+        };
+        self.store.update(cx, |s, cx| {
+            s.gdrive_status = SyncState::Idle;
+            s.gdrive_note.clear();
+            s.mutate_prefs(cx, |p| {
+                p.gdrive_email.clear();
+                p.gdrive_last_sync = 0;
+                p.gdrive_merged_md5s.clear();
+            });
+        });
+        self.gdrive_msg = "Signed out of Google Drive.".into();
+        cx.notify();
+        cx.background_executor()
+            .spawn(async move {
+                crate::data::gdrive_sync::sign_out(&cid, &csec, &dir);
+            })
+            .detach();
+    }
+
+    fn clear_gdrive_cloud(&mut self, cx: &mut Context<Self>) {
+        let (cid, csec, dir) = {
+            let s = self.store.read(cx);
+            let p = s.prefs();
+            (
+                p.gdrive_client_id.clone(),
+                p.gdrive_client_secret.clone(),
+                s.data_dir(),
+            )
+        };
+        self.gdrive_msg = "Deleting cloud sync replicas…".into();
+        cx.notify();
+        cx.spawn(async move |this, cx| {
+            let res = cx
+                .background_executor()
+                .spawn(async move {
+                    crate::data::gdrive_sync::delete_remote_data(&cid, &csec, &dir)
+                })
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                match res {
+                    Ok(n) => {
+                        this.gdrive_msg = format!("Deleted {n} file(s) from Google Drive appDataFolder.");
+                        this.store.update(cx, |s, cx| {
+                            s.gdrive_status = SyncState::Idle;
+                            s.mutate_prefs(cx, |p| {
+                                p.gdrive_merged_md5s.clear();
+                                p.gdrive_last_sync = 0;
+                            });
+                        });
+                    }
+                    Err(e) => this.gdrive_msg = e,
+                }
+                cx.notify();
+            });
+        })
+        .detach();
     }
 
     fn submit_password_login(&mut self, cx: &mut Context<Self>) {
@@ -549,6 +727,86 @@ impl PreferencesView {
         )
         .border_b_0();
 
+        let reader_bg = cfg.reader_bg;
+        let bg_chips = [
+            (crate::store::ReaderBg::Default, "Default"),
+            (crate::store::ReaderBg::Black, "OLED Black"),
+            (crate::store::ReaderBg::Sepia, "Sepia"),
+            (crate::store::ReaderBg::White, "White"),
+        ]
+        .map(|(bg, label)| {
+            let st = self.store.clone();
+            chip_button(("reader-bg", bg as usize), label, reader_bg == bg).on_click(
+                move |_, _, cx| {
+                    st.update(cx, |s, cx| s.mutate_prefs(cx, |p| p.reader_bg = bg));
+                },
+            )
+        });
+        let bg_row = setting_row(
+            "Reader background",
+            "Canvas color behind manga pages (ported from Kuroha Android).".into(),
+            div().children(bg_chips),
+        );
+
+        let zoom_out = cfg.webtoon_zoom_out;
+        let zoom_chips = [
+            (0u8, "Full (0%)"),
+            (10, "10%"),
+            (20, "20%"),
+            (30, "30%"),
+        ]
+        .map(|(pct, label)| {
+            let st = self.store.clone();
+            chip_button(("wt-zoom", pct as usize), label, zoom_out == pct).on_click(
+                move |_, _, cx| {
+                    st.update(cx, |s, cx| s.mutate_prefs(cx, |p| p.webtoon_zoom_out = pct));
+                },
+            )
+        });
+        let zoom_row = setting_row(
+            "Webtoon side margins",
+            "Add horizontal padding in vertical scroll mode for comfortable ultrawide reading."
+                .into(),
+            div().children(zoom_chips),
+        );
+
+        let dim_pct = cfg.reader_dim_percent;
+        let dim_chips = [
+            (0u8, "Off"),
+            (20, "20%"),
+            (40, "40%"),
+            (60, "60%"),
+        ]
+        .map(|(pct, label)| {
+            let st = self.store.clone();
+            chip_button(("reader-dim", pct as usize), label, dim_pct == pct).on_click(
+                move |_, _, cx| {
+                    st.update(cx, |s, cx| s.mutate_prefs(cx, |p| p.reader_dim_percent = pct));
+                },
+            )
+        });
+        let dim_row = setting_row(
+            "Night dimming",
+            "Darken manga pages for comfortable late-night reading.".into(),
+            div().children(dim_chips),
+        );
+
+        let st_warm = self.store.clone();
+        let warm_row = prefs_toggle_row(
+            "pref-warm-tint",
+            "Warm eye-care tint",
+            "Apply a subtle amber filter over reader pages to reduce blue light.",
+            cfg.reader_warm_tint,
+            false,
+            false,
+            true,
+        )
+        .on_click(move |_, _, cx| {
+            st_warm.update(cx, |s, cx| {
+                s.mutate_prefs(cx, |p| p.reader_warm_tint = !p.reader_warm_tint);
+            });
+        });
+
         div()
             .child(section_card(
                 "Pages",
@@ -556,8 +814,17 @@ impl PreferencesView {
                     mode_row.into_any_element(),
                     detect_row.into_any_element(),
                     gaps_row.into_any_element(),
+                    zoom_row.into_any_element(),
                     nums_row.into_any_element(),
                     toast_row.into_any_element(),
+                ],
+            ))
+            .child(section_card(
+                "Display & Color Filter",
+                vec![
+                    bg_row.into_any_element(),
+                    dim_row.into_any_element(),
+                    warm_row.into_any_element(),
                 ],
             ))
             .child(section_card(
@@ -715,10 +982,11 @@ impl PreferencesView {
     }
 
     fn render_privacy_pane(&self, cx: &mut Context<Self>) -> AnyElement {
-        let (nsfw, discord_skip_nsfw, incognito_nsfw) = {
+        let (nsfw, discord_skip_nsfw, incognito_nsfw, incognito_all) = {
             let p = self.store.read(cx).prefs();
-            (p.nsfw, !p.discord_allow_nsfw, p.incognito_nsfw)
+            (p.nsfw, !p.discord_allow_nsfw, p.incognito_nsfw, p.incognito_mode)
         };
+        let (lib_cnt, read_cnt, hist_cnt, shelf_cnt) = self.store.read(cx).reading_stats();
         let toggle_nsfw = |id: &'static str,
                            title: &'static str,
                            note: &'static str,
@@ -747,21 +1015,68 @@ impl PreferencesView {
             ("nsfw-extensions", "Installed extensions", "Hide 18+ extensions from the hub", ContentArea::Extensions, |n| n.extensions = !n.extensions),
         ];
 
-        let st_incog = self.store.clone();
-        let incognito_row = prefs_toggle_row(
-            "nsfw-incognito",
-            "Incognito mode for NSFW manga",
-            "Do not record reading history when opening 18+ titles.",
-            incognito_nsfw,
+        let st_incog_all = self.store.clone();
+        let incognito_all_row = prefs_toggle_row(
+            "global-incognito",
+            "Global Incognito mode",
+            "Pause reading history and progress updates for all manga while enabled.",
+            incognito_all,
             false,
             false,
-            true,
+            false,
         )
         .on_click(move |_, _, cx| {
-            st_incog.update(cx, |s, cx| {
-                s.mutate_prefs(cx, |p| p.incognito_nsfw = !p.incognito_nsfw);
+            st_incog_all.update(cx, |s, cx| {
+                s.mutate_prefs(cx, |p| p.incognito_mode = !p.incognito_mode);
             });
         });
+
+        let stats_row = div()
+            .w_full()
+            .py(u(12.0))
+            .border_t_1()
+            .border_color(crate::rgb(CLR_RULE))
+            .flex()
+            .items_center()
+            .justify_between()
+            .child(
+                div()
+                    .text_size(u(13.0))
+                    .text_color(crate::rgb(CLR_MUTED))
+                    .child("Local reading statistics"),
+            )
+            .child(
+                div()
+                    .font_family(fonts::mono())
+                    .text_size(u(12.0))
+                    .text_color(crate::rgb(CLR_TEXT))
+                    .child(format!(
+                        "{lib_cnt} in library · {read_cnt} chapters read · {hist_cnt} in history · {shelf_cnt} shelves"
+                    )),
+            );
+
+        let st_incog = self.store.clone();
+        let incognito_row = div()
+            .flex()
+            .flex_col()
+            .child(incognito_all_row)
+            .child(
+                prefs_toggle_row(
+                    "nsfw-incognito",
+                    "Incognito mode for NSFW manga",
+                    "Do not record reading history when opening 18+ titles.",
+                    incognito_nsfw,
+                    false,
+                    false,
+                    true,
+                )
+                .on_click(move |_, _, cx| {
+                    st_incog.update(cx, |s, cx| {
+                        s.mutate_prefs(cx, |p| p.incognito_nsfw = !p.incognito_nsfw);
+                    });
+                }),
+            )
+            .child(stats_row);
 
         let store_for_discord_nsfw = self.store.clone();
         let discord_nsfw_row = prefs_toggle_row(
@@ -1092,6 +1407,14 @@ impl PreferencesView {
             )
             .child(div().flex_none().flex().gap(u(6.0)).children(heap_chips));
 
+        let active_engine = self.store.read(cx).prefs().source_engine;
+        let jvm_running = self.registry.read(cx).host().is_jvm_running();
+
+        let mut runtime_rows = vec![solver_row.into_any_element()];
+        if active_engine.uses_jvm() || jvm_running {
+            runtime_rows.push(heap_row.into_any_element());
+        }
+
         div()
             .child(section_card(
                 "Storage & Data Cleanup",
@@ -1102,10 +1425,7 @@ impl PreferencesView {
                     cookies_row.into_any_element(),
                 ],
             ))
-            .child(section_card(
-                "Network & Runtime",
-                vec![solver_row.into_any_element(), heap_row.into_any_element()],
-            ))
+            .child(section_card("Network & Runtime", runtime_rows))
             .into_any_element()
     }
 
@@ -1349,7 +1669,216 @@ impl PreferencesView {
             )
             .child(div().flex_none().w(u(280.0)).child(self.discord_app_input.clone()));
 
+        let (gd_email, gd_auto, gd_fav, gd_hist, gd_cat, gd_bm) = {
+            let p = self.store.read(cx).prefs();
+            (
+                p.gdrive_email.clone(),
+                p.gdrive_auto_sync_mins,
+                p.gdrive_sync_favourites,
+                p.gdrive_sync_history,
+                p.gdrive_sync_categories,
+                p.gdrive_sync_bookmarks,
+            )
+        };
+        let gd_signed_in = !gd_email.is_empty();
+        let (gd_status_label, gd_is_err) = match &self.store.read(cx).gdrive_status {
+            SyncState::Idle => (
+                if gd_signed_in {
+                    format!("Connected: {gd_email}")
+                } else {
+                    "Not signed in".to_string()
+                },
+                false,
+            ),
+            SyncState::Syncing => ("Syncing with Google Drive…".to_string(), false),
+            SyncState::Done(at) => (
+                format!(
+                    "{gd_email} · Synced {}",
+                    crate::store::ago(*at, crate::store::epoch_ms())
+                ),
+                false,
+            ),
+            SyncState::Failed(err) => (err.clone(), true),
+        };
+        let gd_note = if !self.gdrive_msg.is_empty() {
+            self.gdrive_msg.clone()
+        } else {
+            self.store.read(cx).gdrive_note.clone()
+        };
+
+        let gd_auto_chips = [
+            (0u32, "Manual"),
+            (1, "On startup"),
+            (15, "15 min"),
+            (60, "Hourly"),
+        ]
+        .map(|(mins, label)| {
+            let st = self.store.clone();
+            chip_button(("gd-auto", mins as usize), label, gd_auto == mins).on_click(
+                move |_, _, cx| {
+                    st.update(cx, |s, cx| {
+                        s.mutate_prefs(cx, |p| p.gdrive_auto_sync_mins = mins);
+                    });
+                },
+            )
+        });
+
+        let gd_content_chips = [
+            ("gd-fav", "Library", gd_fav, 0usize),
+            ("gd-hist", "History", gd_hist, 1usize),
+            ("gd-cat", "Categories", gd_cat, 2usize),
+            ("gd-bm", "Bookmarks", gd_bm, 3usize),
+        ]
+        .map(|(id, label, active, idx)| {
+            let st = self.store.clone();
+            chip_button(id, label, active).on_click(move |_, _, cx| {
+                st.update(cx, |s, cx| {
+                    s.mutate_prefs(cx, |p| match idx {
+                        0 => p.gdrive_sync_favourites = !p.gdrive_sync_favourites,
+                        1 => p.gdrive_sync_history = !p.gdrive_sync_history,
+                        2 => p.gdrive_sync_categories = !p.gdrive_sync_categories,
+                        _ => p.gdrive_sync_bookmarks = !p.gdrive_sync_bookmarks,
+                    });
+                });
+            })
+        });
+
+        let gdrive_body = div()
+            .w_full()
+            .py(u(14.0))
+            .border_t_1()
+            .border_color(crate::rgb(CLR_RULE))
+            .flex()
+            .flex_col()
+            .gap(u(12.0))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap_4()
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .flex()
+                            .flex_col()
+                            .gap(u(3.0))
+                            .child(
+                                div()
+                                    .text_size(u(14.0))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(crate::rgb(if gd_is_err {
+                                        crate::DANGER
+                                    } else {
+                                        CLR_TEXT
+                                    }))
+                                    .child(gd_status_label),
+                            )
+                            .child(
+                                div()
+                                    .text_size(u(12.0))
+                                    .text_color(crate::rgb(CLR_MUTED))
+                                    .child("Uses the same Google Drive appDataFolder & schema v3 replicas as Kuroha Android."),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(u(8.0))
+                            .when(!gd_signed_in, |d| {
+                                d.child(
+                                    chip_button(
+                                        "gd-signin",
+                                        if self.gdrive_auth_busy {
+                                            "Waiting for browser…"
+                                        } else {
+                                            "Sign in with Google"
+                                        },
+                                        true,
+                                    )
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.start_gdrive_signin(cx);
+                                    })),
+                                )
+                            })
+                            .when(gd_signed_in, |d| {
+                                d.child(
+                                    chip_button("gd-sync-now", "Sync now", true).on_click(
+                                        cx.listener(|this, _, _, cx| {
+                                            this.trigger_gdrive_sync(cx);
+                                        }),
+                                    ),
+                                )
+                                .child(
+                                    chip_button("gd-clear", "Clear cloud", false).on_click(
+                                        cx.listener(|this, _, _, cx| {
+                                            this.clear_gdrive_cloud(cx);
+                                        }),
+                                    ),
+                                )
+                                .child(
+                                    chip_button("gd-signout", "Sign out", false).on_click(
+                                        cx.listener(|this, _, _, cx| {
+                                            this.signout_gdrive(cx);
+                                        }),
+                                    ),
+                                )
+                            }),
+                    ),
+            )
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(u(10.0))
+                    .child(div().flex_1().min_w_0().child(self.gdrive_client_id_input.clone()))
+                    .child(div().w(u(240.0)).child(self.gdrive_client_secret_input.clone())),
+            )
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap_4()
+                    .child(
+                        div()
+                            .text_size(u(13.0))
+                            .text_color(crate::rgb(CLR_MUTED))
+                            .child("Sync content"),
+                    )
+                    .child(div().flex().items_center().gap(u(6.0)).children(gd_content_chips)),
+            )
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap_4()
+                    .child(
+                        div()
+                            .text_size(u(13.0))
+                            .text_color(crate::rgb(CLR_MUTED))
+                            .child("Auto-sync"),
+                    )
+                    .child(div().flex().items_center().gap(u(6.0)).children(gd_auto_chips)),
+            )
+            .when(!gd_note.is_empty(), |d| {
+                d.child(
+                    div()
+                        .font_family(fonts::mono())
+                        .text_size(u(12.0))
+                        .text_color(crate::rgb(CLR_ACCENT_FG))
+                        .child(gd_note),
+                )
+            });
+
         div()
+            .child(section_card(
+                "Google Drive Sync (Cross-Platform)",
+                vec![gdrive_body.into_any_element()],
+            ))
             .child(section_card("Tracking", vec![tracking_card_body.into_any_element()]))
             .child(section_card(
                 "Discord",
@@ -1358,7 +1887,7 @@ impl PreferencesView {
                     discord_app_row.into_any_element(),
                 ],
             ))
-            .child(section_card("Sync", vec![sync_body.into_any_element()]))
+            .child(section_card("SyncYomi (Self-Hosted)", vec![sync_body.into_any_element()]))
             .into_any_element()
     }
 

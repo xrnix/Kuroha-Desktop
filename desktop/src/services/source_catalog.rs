@@ -1,10 +1,13 @@
-//! Installed extension bundle loader and source catalog index.
+//! Installed extension bundle loader and hybrid source catalog index (Kuroha Rust + Android JVM).
 
 use crate::extensions::{self, ExtBundle, ExtRepo};
 use crate::host::JvmBridge;
-use crate::store::LibraryStore;
+use crate::services::rust_sources::{
+    BrandGroup, is_rust_pkg, rust_pkg_id, rust_source_id, strip_rust_pkg,
+};
+use crate::store::{LibraryStore, SourceEngineMode};
 use crate::{SourceHandle, call};
-use gpui::{AsyncApp, Context, SharedString, WeakEntity};
+use gpui::{AsyncApp, Context, Entity, SharedString, WeakEntity};
 use serde_json::{Value, json};
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
@@ -22,6 +25,7 @@ pub struct CatalogSource {
 
 pub struct ExtensionRegistry {
     host: Arc<JvmBridge>,
+    store: Entity<LibraryStore>,
     data_dir: PathBuf,
     pub sources: Vec<CatalogSource>,
     pub installed: HashSet<String>,
@@ -30,32 +34,283 @@ pub struct ExtensionRegistry {
     pub busy: HashSet<String>,
     pub errors: HashMap<String, String>,
     pub index: Option<Arc<Vec<ExtBundle>>>,
+    jvm_index: Vec<ExtBundle>,
+    rust_brands: Vec<BrandGroup>,
+    pub rust_count: usize,
+    pub rust_status: SharedString,
     pub status: SharedString,
     pub index_errors: Vec<String>,
 }
 
 impl ExtensionRegistry {
-    pub fn new(host: Arc<JvmBridge>, data_dir: PathBuf, cx: &mut Context<Self>) -> Self {
+    pub fn new(
+        host: Arc<JvmBridge>,
+        data_dir: PathBuf,
+        store: Entity<LibraryStore>,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let mode = store.read(cx).prefs().source_engine;
+        let has_url = !store.read(cx).prefs().rust_sources_url.trim().is_empty();
         let instance = Self {
             host,
+            store,
             data_dir,
             sources: Vec::new(),
             installed: HashSet::new(),
             versions: HashMap::new(),
-            ready: false,
+            ready: !mode.uses_jvm(),
             busy: HashSet::new(),
             errors: HashMap::new(),
             index: None,
-            status: "Starting extension engine…".into(),
+            jvm_index: Vec::new(),
+            rust_brands: Vec::new(),
+            rust_count: 0,
+            rust_status: if !mode.uses_rust() {
+                SharedString::default()
+            } else if has_url {
+                "Loading Kuroha Rust catalog…".into()
+            } else {
+                "No activation link set. Paste a signed catalog URL to enable.".into()
+            },
+            status: if mode.uses_jvm() {
+                "Starting extension engine…".into()
+            } else {
+                SharedString::default()
+            },
             index_errors: Vec::new(),
         };
-        Self::bootstrap_bundles(cx);
+        if mode.uses_rust() && has_url {
+            Self::bootstrap_rust_sources(cx, false);
+        }
+        if mode.uses_jvm() {
+            Self::bootstrap_bundles(cx);
+        }
         instance
+    }
+
+    pub fn host(&self) -> &Arc<JvmBridge> {
+        &self.host
+    }
+
+    pub fn apply_engine_mode(&mut self, mode: SourceEngineMode, cx: &mut Context<Self>) {
+        if let Err(err) = self.host.set_mode(mode) {
+            self.status = err.into();
+        } else {
+            self.status = SharedString::default();
+        }
+
+        if !mode.uses_jvm() {
+            self.sources.retain(|s| is_rust_pkg(&s.pkg));
+            self.installed.retain(|p| is_rust_pkg(p));
+            self.versions.retain(|p, _| is_rust_pkg(p));
+            self.errors.retain(|p, _| is_rust_pkg(p));
+            self.ready = true;
+        }
+        if !mode.uses_rust() {
+            self.sources.retain(|s| !is_rust_pkg(&s.pkg));
+            self.installed.retain(|p| !is_rust_pkg(p));
+            self.versions.retain(|p, _| !is_rust_pkg(p));
+            self.rust_brands.clear();
+            self.rust_brands.shrink_to_fit();
+            self.rust_count = 0;
+            self.rust_status = SharedString::default();
+        }
+
+        self.rebuild_combined_index(mode);
+
+        if mode.uses_rust() {
+            let has_url = !self.store.read(cx).prefs().rust_sources_url.trim().is_empty();
+            if !has_url {
+                self.rust_brands.clear();
+                self.rust_count = 0;
+                if let Some(engine) = self.host.rust_engine() {
+                    engine.clear();
+                }
+                self.rust_status =
+                    "No activation link set. Paste a signed catalog URL to enable.".into();
+            } else if self.rust_brands.is_empty() {
+                Self::bootstrap_rust_sources(cx, false);
+            } else {
+                self.sync_enabled_rust_sources(cx);
+            }
+        }
+        if mode.uses_jvm() {
+            let has_jvm = self.sources.iter().any(|s| !is_rust_pkg(&s.pkg));
+            if !has_jvm {
+                self.ready = false;
+                Self::bootstrap_bundles(cx);
+            }
+        }
+        cx.notify();
+    }
+
+    pub fn refresh_rust_catalog(&mut self, cx: &mut Context<Self>) {
+        let has_url = !self.store.read(cx).prefs().rust_sources_url.trim().is_empty();
+        if !has_url {
+            self.rust_brands.clear();
+            self.rust_count = 0;
+            if let Some(engine) = self.host.rust_engine() {
+                engine.clear();
+            }
+            self.sources.retain(|s| !is_rust_pkg(&s.pkg));
+            self.installed.retain(|p| !is_rust_pkg(p));
+            self.versions.retain(|p, _| !is_rust_pkg(p));
+            self.rust_status =
+                "No activation link set. Paste a signed catalog URL to enable.".into();
+            let mode = self.store.read(cx).prefs().source_engine;
+            self.rebuild_combined_index(mode);
+            cx.notify();
+            return;
+        }
+        Self::bootstrap_rust_sources(cx, true);
+    }
+
+    fn bootstrap_rust_sources(cx: &mut Context<Self>, force_network: bool) {
+        cx.spawn(async move |weak, cx| {
+            let (host_ref, url) = weak
+                .read_with(cx, |reg, cx| {
+                    let target = reg.store.read(cx).prefs().rust_sources_url.trim().to_string();
+                    (reg.host.clone(), target)
+                })
+                .ok()?;
+
+            if url.is_empty() {
+                return Some(());
+            }
+
+            if !force_network {
+                if let Some(engine) = host_ref.rust_engine() {
+                    let cached = cx
+                        .background_executor()
+                        .spawn(async move { engine.load_from_cache() })
+                        .await;
+                    if let Ok(brands) = cached {
+                        let _ = weak.update(cx, |reg, cx| {
+                            reg.apply_rust_brands(brands, cx);
+                        });
+                    }
+                }
+            } else {
+                let _ = weak.update(cx, |reg, cx| {
+                    reg.rust_status = "Verifying & loading catalog…".into();
+                    cx.notify();
+                });
+            }
+
+            let Some(engine) = host_ref.rust_engine() else {
+                return Some(());
+            };
+            let fetched = cx
+                .background_executor()
+                .spawn(async move { engine.fetch_and_load(&url) })
+                .await;
+
+            let _ = weak.update(cx, |reg, cx| match fetched {
+                Ok(brands) => {
+                    reg.apply_rust_brands(brands, cx);
+                }
+                Err(err) => {
+                    if reg.rust_brands.is_empty() {
+                        reg.rust_status = format!("Catalog error: {err}").into();
+                    }
+                    cx.notify();
+                }
+            });
+            Some(())
+        })
+        .detach();
+    }
+
+    fn apply_rust_brands(&mut self, brands: Vec<BrandGroup>, cx: &mut Context<Self>) {
+        self.rust_count = brands.len();
+        self.rust_brands = brands;
+        self.rust_status = format!("{} verified sources (brand-grouped)", self.rust_count).into();
+        let mode = self.store.read(cx).prefs().source_engine;
+        if mode.uses_rust() {
+            self.sync_enabled_rust_sources(cx);
+            self.rebuild_combined_index(mode);
+        }
+        cx.notify();
+    }
+
+    fn sync_enabled_rust_sources(&mut self, cx: &mut Context<Self>) {
+        let enabled: HashSet<String> = self
+            .store
+            .read(cx)
+            .prefs()
+            .enabled_rust_sources
+            .iter()
+            .cloned()
+            .collect();
+
+        self.sources.retain(|s| !is_rust_pkg(&s.pkg));
+        self.installed.retain(|p| !is_rust_pkg(p));
+        self.versions.retain(|p, _| !is_rust_pkg(p));
+
+        for brand in &self.rust_brands {
+            let is_enabled = enabled.contains(&brand.brand_id)
+                || brand.variants.iter().any(|v| enabled.contains(&v.id));
+            if is_enabled {
+                let pkg = rust_pkg_id(&brand.brand_id);
+                self.installed.insert(pkg.clone());
+                self.versions.insert(pkg.clone(), brand.tier_label.to_string());
+                let primary_url = brand.domains.first().cloned().unwrap_or_default();
+                for lang in &brand.langs {
+                    self.sources.push(CatalogSource {
+                        id: rust_source_id(&brand.brand_id, lang),
+                        name: brand.name.clone(),
+                        lang: lang.clone(),
+                        pkg: pkg.clone(),
+                        supports_latest: true,
+                        base_url: primary_url.clone(),
+                    });
+                }
+            }
+        }
+        sort_catalog(&mut self.sources);
+    }
+
+    fn rebuild_combined_index(&mut self, mode: SourceEngineMode) {
+        let mut combined = Vec::new();
+        if mode.uses_rust() {
+            for brand in &self.rust_brands {
+                let origin_ids: Vec<String> = brand
+                    .langs
+                    .iter()
+                    .map(|lang| rust_source_id(&brand.brand_id, lang))
+                    .collect();
+                combined.push(ExtBundle::rust_source(
+                    rust_pkg_id(&brand.brand_id),
+                    origin_ids,
+                    brand.name.clone(),
+                    brand.langs.clone(),
+                    brand.nsfw,
+                    brand.mixed,
+                    brand.badge_url.clone(),
+                    brand.tier_label,
+                ));
+            }
+        }
+        if mode.uses_jvm() {
+            combined.extend(self.jvm_index.iter().cloned());
+        }
+        if !combined.is_empty() || self.index.is_some() {
+            self.index = Some(Arc::new(combined));
+        }
     }
 
     fn bootstrap_bundles(cx: &mut Context<Self>) {
         cx.spawn(async move |weak, cx| {
-            let (host_ref, root_dir) = weak.read_with(cx, |reg, _| (reg.host.clone(), reg.data_dir.clone())).ok()?;
+            let (host_ref, root_dir) = weak
+                .read_with(cx, |reg, _| (reg.host.clone(), reg.data_dir.clone()))
+                .ok()?;
+            if !host_ref.is_jvm_running() {
+                let _ = weak.update(cx, |reg, cx| {
+                    reg.ready = true;
+                    cx.notify();
+                });
+                return Some(());
+            }
             let discovered: Vec<(String, PathBuf, String, String)> = cx
                 .background_executor()
                 .spawn(async move {
@@ -76,7 +331,13 @@ impl ExtensionRegistry {
                     let host_ref = host_ref.clone();
                     let mut cx = cx.clone();
                     async move {
-                        let reply = call(&host_ref, &mut cx, "load", json!({ "jar": jar_path, "signingKey": sig })).await;
+                        let reply = call(
+                            &host_ref,
+                            &mut cx,
+                            "load",
+                            json!({ "jar": jar_path, "signingKey": sig }),
+                        )
+                        .await;
                         (pkg_id, ver, reply)
                     }
                 })
@@ -111,7 +372,10 @@ impl ExtensionRegistry {
                 }
                 sort_catalog(&mut reg.sources);
                 reg.ready = true;
-                if reg.status.starts_with("Initializing") || reg.status.starts_with("Loading") {
+                if reg.status.starts_with("Initializing")
+                    || reg.status.starts_with("Loading")
+                    || reg.status.starts_with("Starting")
+                {
                     reg.status = SharedString::default();
                 }
                 cx.notify();
@@ -159,7 +423,7 @@ impl ExtensionRegistry {
             .filter(|entry| entry.pkg == pkg)
             .map(|entry| entry.lang.clone())
             .collect();
-        list.sort_by_key(|code| (code != "all", code.clone()));
+        list.sort_by_key(|code| (code != "en", code != "all", code.clone()));
         list.dedup();
         list
     }
@@ -172,7 +436,7 @@ impl ExtensionRegistry {
         if available.iter().any(|code| code == "en") {
             vec!["en".into()]
         } else {
-            available
+            available.into_iter().take(1).collect()
         }
     }
 
@@ -195,15 +459,27 @@ impl ExtensionRegistry {
     }
 
     pub fn load_repo_cache(&mut self, repos: Vec<ExtRepo>, cx: &mut Context<Self>) {
+        let mode = self.store.read(cx).prefs().source_engine;
+        let jvm_repos: Vec<ExtRepo> = repos
+            .into_iter()
+            .filter(|r| r.key != crate::services::rust_sources::RUST_REPO_KEY)
+            .collect();
+        if !mode.uses_jvm() {
+            self.rebuild_combined_index(mode);
+            cx.notify();
+            return;
+        }
         let root_dir = self.data_dir.clone();
         cx.spawn(async move |weak, cx| {
             let items = cx
                 .background_executor()
-                .spawn(async move { extensions::read_cached_catalog(&repos, &root_dir) })
+                .spawn(async move { extensions::read_cached_catalog(&jvm_repos, &root_dir) })
                 .await;
             let _ = weak.update(cx, |reg, cx| {
-                if reg.index.is_none() {
-                    reg.index = Some(Arc::new(items));
+                if reg.jvm_index.is_empty() {
+                    reg.jvm_index = items;
+                    let m = reg.store.read(cx).prefs().source_engine;
+                    reg.rebuild_combined_index(m);
                     cx.notify();
                 }
             });
@@ -212,25 +488,42 @@ impl ExtensionRegistry {
     }
 
     pub fn reload_repo_index(&mut self, repos: Vec<ExtRepo>, cx: &mut Context<Self>) {
+        let mode = self.store.read(cx).prefs().source_engine;
+        let jvm_repos: Vec<ExtRepo> = repos
+            .into_iter()
+            .filter(|r| r.key != crate::services::rust_sources::RUST_REPO_KEY)
+            .collect();
+        if mode.uses_rust() && !self.store.read(cx).prefs().rust_sources_url.trim().is_empty() {
+            Self::bootstrap_rust_sources(cx, true);
+        }
+        if !mode.uses_jvm() {
+            self.rebuild_combined_index(mode);
+            cx.notify();
+            return;
+        }
         let root_dir = self.data_dir.clone();
         cx.spawn(async move |weak, cx| {
             let cached = {
-                let (d, r) = (root_dir.clone(), repos.clone());
+                let (d, r) = (root_dir.clone(), jvm_repos.clone());
                 cx.background_executor()
                     .spawn(async move { extensions::read_cached_catalog(&r, &d) })
                     .await
             };
             let _ = weak.update(cx, |reg, cx| {
-                reg.index = Some(Arc::new(cached));
+                reg.jvm_index = cached;
+                let m = reg.store.read(cx).prefs().source_engine;
+                reg.rebuild_combined_index(m);
                 cx.notify();
             });
             let (updated, failures) = cx
                 .background_executor()
-                .spawn(async move { extensions::download_repo_index(&repos, &root_dir) })
+                .spawn(async move { extensions::download_repo_index(&jvm_repos, &root_dir) })
                 .await;
             let _ = weak.update(cx, |reg, cx| {
-                reg.index = Some(Arc::new(updated));
+                reg.jvm_index = updated;
                 reg.index_errors = failures;
+                let m = reg.store.read(cx).prefs().source_engine;
+                reg.rebuild_combined_index(m);
                 cx.notify();
             });
         })
@@ -238,6 +531,19 @@ impl ExtensionRegistry {
     }
 
     pub fn install(&mut self, ext: ExtBundle, cx: &mut Context<Self>) {
+        if let Some(brand_id) = strip_rust_pkg(&ext.pkg).map(str::to_string) {
+            self.store.update(cx, |st, cx| {
+                st.mutate_prefs(cx, |p| {
+                    if !p.enabled_rust_sources.iter().any(|id| id == &brand_id) {
+                        p.enabled_rust_sources.push(brand_id.clone());
+                    }
+                });
+            });
+            self.sync_enabled_rust_sources(cx);
+            cx.notify();
+            return;
+        }
+
         if !self.busy.insert(ext.pkg.clone()) {
             return;
         }
@@ -264,6 +570,20 @@ impl ExtensionRegistry {
     }
 
     pub fn uninstall(&mut self, pkg: &str, cx: &mut Context<Self>) {
+        if let Some(brand_id) = strip_rust_pkg(pkg).map(str::to_string) {
+            self.store.update(cx, |st, cx| {
+                st.mutate_prefs(cx, |p| {
+                    p.enabled_rust_sources.retain(|id| id != &brand_id);
+                });
+            });
+            self.sources.retain(|entry| entry.pkg != pkg);
+            self.installed.remove(pkg);
+            self.versions.remove(pkg);
+            self.errors.remove(pkg);
+            cx.notify();
+            return;
+        }
+
         extensions::uninstall(pkg, &self.data_dir);
         self.sources.retain(|entry| entry.pkg != pkg);
         self.installed.remove(pkg);
@@ -273,7 +593,13 @@ impl ExtensionRegistry {
     }
 }
 
-async fn activate_bundle(weak: &WeakEntity<ExtensionRegistry>, host: &Arc<JvmBridge>, cx: &mut AsyncApp, pkg: String, jar: PathBuf) {
+async fn activate_bundle(
+    weak: &WeakEntity<ExtensionRegistry>,
+    host: &Arc<JvmBridge>,
+    cx: &mut AsyncApp,
+    pkg: String,
+    jar: PathBuf,
+) {
     let ver = extensions::parse_version_num(&jar);
     let sig = {
         let jar_copy = jar.clone();

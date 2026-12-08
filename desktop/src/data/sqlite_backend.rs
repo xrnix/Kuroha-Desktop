@@ -156,6 +156,8 @@ fn snapshot_settings(doc: &Data) -> SettingsSnapshot {
     let opt_u32 = |v: Option<u32>| v.map_or(Sql::Null, |x| Sql::Integer(x as i64));
 
     let mut scalars = vec![
+        ("source_engine", Sql::Text(p.source_engine.as_str().into())),
+        ("rust_sources_url", Sql::Text(p.rust_sources_url.clone())),
         ("host_heap_mb", opt_u32(p.host_heap_mb)),
         ("last_update_check", Sql::Integer(p.last_update_check)),
         ("dismissed_update", Sql::Text(p.dismissed_update.clone())),
@@ -171,6 +173,21 @@ fn snapshot_settings(doc: &Data) -> SettingsSnapshot {
         ("sync.v1_etag", Sql::Text(sy.legacy_etag.clone())),
         ("preload_pages", p.preload_pages.map_or(Sql::Null, |n| Sql::Integer(n as i64))),
         ("discord_app_id", Sql::Text(p.discord_app_id.clone())),
+        ("reader_bg", Sql::Text(match p.reader_bg {
+            super::ReaderBg::Default => "default",
+            super::ReaderBg::Black => "black",
+            super::ReaderBg::Sepia => "sepia",
+            super::ReaderBg::White => "white",
+        }.into())),
+        ("reader_dim_percent", Sql::Integer(p.reader_dim_percent as i64)),
+        ("webtoon_zoom_out", Sql::Integer(p.webtoon_zoom_out as i64)),
+        ("gdrive.client_id", Sql::Text(p.gdrive_client_id.clone())),
+        ("gdrive.client_secret", Sql::Text(p.gdrive_client_secret.clone())),
+        ("gdrive.email", Sql::Text(p.gdrive_email.clone())),
+        ("gdrive.device_id", Sql::Text(p.gdrive_device_id.clone())),
+        ("gdrive.auto_sync_mins", Sql::Integer(p.gdrive_auto_sync_mins as i64)),
+        ("gdrive.last_sync", Sql::Integer(p.gdrive_last_sync)),
+        ("gdrive.merged_md5s", Sql::Text(serde_json::to_string(&p.gdrive_merged_md5s).unwrap_or_else(|_| "{}".into()))),
     ];
     push_bools!(
         scalars,
@@ -188,6 +205,12 @@ fn snapshot_settings(doc: &Data) -> SettingsSnapshot {
         "auto_clear_read_downloads" => p.auto_clear_read_downloads,
         "discord_rpc" => p.discord_rpc,
         "discord_allow_nsfw" => p.discord_allow_nsfw,
+        "incognito_mode" => p.incognito_mode,
+        "reader_warm_tint" => p.reader_warm_tint,
+        "gdrive.sync_favourites" => p.gdrive_sync_favourites,
+        "gdrive.sync_history" => p.gdrive_sync_history,
+        "gdrive.sync_categories" => p.gdrive_sync_categories,
+        "gdrive.sync_bookmarks" => p.gdrive_sync_bookmarks,
         "nsfw.all" => n.all,
         "nsfw.mixed" => n.mixed,
         "nsfw.library" => n.library,
@@ -218,6 +241,7 @@ fn snapshot_settings(doc: &Data) -> SettingsSnapshot {
         ("mixed_sources", &p.mixed_sources),
         ("dismissed_explore", &p.dismissed_explore),
         ("deleted_categories", &doc.deleted_categories),
+        ("enabled_rust_sources", &p.enabled_rust_sources),
     ] {
         if !src.is_empty() {
             emit_list(k, "", to_sql_strs(src));
@@ -263,6 +287,8 @@ fn hydrate_settings(
     };
 
     let p = &mut doc.prefs;
+    p.source_engine = super::SourceEngineMode::from_str(&get_str("source_engine", p.source_engine.as_str()));
+    p.rust_sources_url = get_str("rust_sources_url", &p.rust_sources_url);
     p.host_heap_mb = get_opt_u32("host_heap_mb", p.host_heap_mb);
     p.preload_pages = match scalars.get("preload_pages") {
         Some(Sql::Integer(n)) => Some((*n).clamp(0, 16) as u8),
@@ -270,6 +296,23 @@ fn hydrate_settings(
         _ => p.preload_pages,
     };
     p.discord_app_id = get_str("discord_app_id", &p.discord_app_id);
+    p.reader_bg = match get_str("reader_bg", "default").as_str() {
+        "black" => super::ReaderBg::Black,
+        "sepia" => super::ReaderBg::Sepia,
+        "white" => super::ReaderBg::White,
+        _ => super::ReaderBg::Default,
+    };
+    p.reader_dim_percent = get_i64("reader_dim_percent", p.reader_dim_percent as i64).clamp(0, 70) as u8;
+    p.webtoon_zoom_out = get_i64("webtoon_zoom_out", p.webtoon_zoom_out as i64).clamp(0, 40) as u8;
+    p.gdrive_client_id = get_str("gdrive.client_id", &p.gdrive_client_id);
+    p.gdrive_client_secret = get_str("gdrive.client_secret", &p.gdrive_client_secret);
+    p.gdrive_email = get_str("gdrive.email", &p.gdrive_email);
+    p.gdrive_device_id = get_str("gdrive.device_id", &p.gdrive_device_id);
+    p.gdrive_auto_sync_mins = get_i64("gdrive.auto_sync_mins", p.gdrive_auto_sync_mins as i64).max(0) as u32;
+    p.gdrive_last_sync = get_i64("gdrive.last_sync", p.gdrive_last_sync);
+    if let Ok(map) = serde_json::from_str::<HashMap<String, String>>(&get_str("gdrive.merged_md5s", "{}")) {
+        p.gdrive_merged_md5s = map;
+    }
     p.last_update_check = get_i64("last_update_check", p.last_update_check);
     p.dismissed_update = get_str("dismissed_update", &p.dismissed_update);
     p.download_dir = get_str("download_dir", &p.download_dir);
@@ -294,6 +337,12 @@ fn hydrate_settings(
         "auto_clear_read_downloads" => p.auto_clear_read_downloads,
         "discord_rpc" => p.discord_rpc,
         "discord_allow_nsfw" => p.discord_allow_nsfw,
+        "incognito_mode" => p.incognito_mode,
+        "reader_warm_tint" => p.reader_warm_tint,
+        "gdrive.sync_favourites" => p.gdrive_sync_favourites,
+        "gdrive.sync_history" => p.gdrive_sync_history,
+        "gdrive.sync_categories" => p.gdrive_sync_categories,
+        "gdrive.sync_bookmarks" => p.gdrive_sync_bookmarks,
         "nsfw.all" => p.nsfw.all,
         "nsfw.mixed" => p.nsfw.mixed,
         "nsfw.library" => p.nsfw.library,
@@ -333,6 +382,7 @@ fn hydrate_settings(
             "mixed_sources" => d.prefs.mixed_sources.extend(txt),
             "dismissed_explore" => d.prefs.dismissed_explore.extend(txt),
             "deleted_categories" => d.deleted_categories.extend(txt),
+            "enabled_rust_sources" => d.prefs.enabled_rust_sources.extend(txt),
             "nsfw_categories" => {
                 if let Sql::Integer(c) = val {
                     d.prefs.nsfw_categories.push(c);
@@ -1082,6 +1132,7 @@ mod tests {
                 chapter_change_toast: true,
                 download_slowdown: true,
                 incognito_nsfw: true,
+                ..Default::default()
             },
             sync: SyncAccount {
                 host: "http://sync".into(),

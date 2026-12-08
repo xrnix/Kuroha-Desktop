@@ -98,7 +98,12 @@ impl ExtensionCatalog {
         cx: &mut Context<Self>,
     ) -> Self {
         let search = cx.new(|cx| InputField::new("Search extensions…", cx));
-        let repo_input = cx.new(|cx| InputField::new("Paste a repo URL (index.min.json)", cx));
+        let repo_input = cx.new(|cx| {
+            InputField::new(
+                "Paste a repo URL (Kuroha Rust index.json or Mihon index.min.json)",
+                cx,
+            )
+        });
         let subs = vec![
             cx.observe(&registry, |this, _, cx| {
                 this.revision += 1;
@@ -163,17 +168,61 @@ impl ExtensionCatalog {
         cx.notify();
 
         cx.spawn(async move |this, cx| {
-            let res = cx
+            let url_clone = raw_url.clone();
+            let res: Result<(extensions::ExtRepo, bool), String> = cx
                 .background_executor()
-                .spawn(async move { extensions::register_repo(&raw_url) })
+                .spawn(async move {
+                    match crate::services::rust_sources::probe_signed_repo(&url_clone) {
+                        Ok(Some((name, _brands))) => Ok((
+                            extensions::ExtRepo {
+                                url: url_clone,
+                                name,
+                                key: crate::services::rust_sources::RUST_REPO_KEY.to_string(),
+                            },
+                            true,
+                        )),
+                        Ok(None) => extensions::register_repo(&url_clone).map(|r| (r, false)),
+                        Err(e) => Err(e),
+                    }
+                })
                 .await;
             let _ = this.update(cx, |this, cx| {
                 this.adding_repo = false;
                 match res {
-                    Ok(repo) => {
-                        this.store.update(cx, |s, cx| s.register_repo(repo, cx));
+                    Ok((repo, is_rust)) => {
+                        let repo_url = repo.url.clone();
+                        if is_rust {
+                            // Replace any previous Kuroha Rust repo entry so there's one active catalog.
+                            let prev_rust_urls: Vec<String> = this
+                                .store
+                                .read(cx)
+                                .repos()
+                                .iter()
+                                .filter(|r| r.key == crate::services::rust_sources::RUST_REPO_KEY)
+                                .map(|r| r.url.clone())
+                                .collect();
+                            this.store.update(cx, |s, cx| {
+                                for old in prev_rust_urls {
+                                    s.unregister_repo(&old, cx);
+                                }
+                                s.register_repo(repo, cx);
+                                s.mutate_prefs(cx, |p| {
+                                    p.rust_sources_url = repo_url;
+                                    if p.source_engine == crate::store::SourceEngineMode::JvmOnly {
+                                        p.source_engine = crate::store::SourceEngineMode::Both;
+                                    }
+                                });
+                            });
+                            let mode = this.store.read(cx).prefs().source_engine;
+                            this.registry.update(cx, |r, cx| {
+                                r.apply_engine_mode(mode, cx);
+                                r.refresh_rust_catalog(cx);
+                            });
+                        } else {
+                            this.store.update(cx, |s, cx| s.register_repo(repo, cx));
+                            this.reload_repos(cx);
+                        }
                         this.repo_input.update(cx, |i, _| i.text.clear());
-                        this.reload_repos(cx);
                     }
                     Err(err) => this.repo_err = Some(err),
                 }
@@ -788,18 +837,119 @@ impl ExtensionCatalog {
     }
 
     fn render_repos_tab(&mut self, cx: &mut Context<Self>) -> AnyElement {
-        let repos = self.store.read(cx).repos().to_vec();
+        use crate::services::rust_sources::RUST_REPO_KEY;
+        use crate::store::SourceEngineMode;
+
+        let mut repos = self.store.read(cx).repos().to_vec();
+        let prefs = self.store.read(cx).prefs().clone();
+        let rust_url = prefs.rust_sources_url.trim().to_string();
+        if !rust_url.is_empty() && !repos.iter().any(|r| r.key == RUST_REPO_KEY) {
+            repos.insert(
+                0,
+                extensions::ExtRepo {
+                    url: rust_url.clone(),
+                    name: "Kuroha Rust Sources".into(),
+                    key: RUST_REPO_KEY.into(),
+                },
+            );
+        }
         let errors = self.registry.read(cx).index_errors.clone();
+        let rust_status = self.registry.read(cx).rust_status.clone();
+        let engine_mode = prefs.source_engine;
+
+        let engine_desc = match engine_mode {
+            SourceEngineMode::RustOnly => {
+                "Pure-Rust + QuickJS sources only. JVM is stopped for lowest memory usage."
+            }
+            SourceEngineMode::JvmOnly => {
+                "Android (JVM) extensions only. Rust engine is unloaded to save RAM."
+            }
+            SourceEngineMode::Both => {
+                "Both Kuroha Rust and Android (JVM) extensions active side-by-side."
+            }
+        };
+
+        let engine_card = div()
+            .p(u(18.0))
+            .rounded(u(crate::R_LG))
+            .bg(crate::rgb(CLR_SURFACE))
+            .flex()
+            .flex_col()
+            .gap(u(10.0))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap_4()
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap(u(2.0))
+                            .child(
+                                div()
+                                    .text_size(u(15.0))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(crate::rgb(CLR_TEXT))
+                                    .child("Source Engine"),
+                            )
+                            .child(
+                                div()
+                                    .text_size(u(12.5))
+                                    .text_color(crate::rgb(CLR_MUTED))
+                                    .child(engine_desc),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(u(6.0))
+                            .children([
+                                (SourceEngineMode::RustOnly, "Kuroha Rust"),
+                                (SourceEngineMode::JvmOnly, "Android (JVM)"),
+                                (SourceEngineMode::Both, "Both"),
+                            ]
+                            .into_iter()
+                            .map(|(mode, label)| {
+                                let active = engine_mode == mode;
+                                chip_button(
+                                    SharedString::from(format!("engine-mode-{label}")),
+                                    label,
+                                    active,
+                                )
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.store.update(cx, |s, cx| {
+                                        s.mutate_prefs(cx, |p| p.source_engine = mode);
+                                    });
+                                    this.registry
+                                        .update(cx, |r, cx| r.apply_engine_mode(mode, cx));
+                                    cx.notify();
+                                }))
+                            })),
+                    ),
+            );
 
         let repo_rows: Vec<AnyElement> = repos
             .into_iter()
             .map(|repo| {
                 let repo_url = repo.url.clone();
+                let is_rust = repo.key == RUST_REPO_KEY;
                 let err_msg = errors
                     .iter()
                     .find(|e| e.starts_with(&format!("{}: ", repo.name)))
                     .cloned();
                 let key_prefix = &repo.key[..repo.key.len().min(16)];
+                let subline = if is_rust {
+                    if rust_status.is_empty() {
+                        "Kuroha Rust · Ed25519 verified".to_string()
+                    } else {
+                        format!("Kuroha Rust · Ed25519 verified · {rust_status}")
+                    }
+                } else {
+                    format!("Android (JVM) · signed by {key_prefix}…")
+                };
 
                 div()
                     .p(u(16.0))
@@ -842,7 +992,7 @@ impl ExtensionCatalog {
                                     .font_family(crate::fonts::mono())
                                     .text_size(u(11.5))
                                     .text_color(crate::rgb(CLR_FAINT))
-                                    .child(format!("signed by {key_prefix}…")),
+                                    .child(subline),
                             )
                             .children(err_msg.map(|msg| {
                                 div()
@@ -855,8 +1005,18 @@ impl ExtensionCatalog {
                         chip_button(SharedString::from(format!("rm-repo-{repo_url}")), "Remove", false)
                             .on_click(cx.listener(move |this, _, _, cx| {
                                 let target = repo_url.clone();
-                                this.store.update(cx, |s, cx| s.unregister_repo(&target, cx));
-                                this.reload_repos(cx);
+                                this.store.update(cx, |s, cx| {
+                                    s.unregister_repo(&target, cx);
+                                    if is_rust {
+                                        s.mutate_prefs(cx, |p| p.rust_sources_url.clear());
+                                    }
+                                });
+                                if is_rust {
+                                    this.registry
+                                        .update(cx, |r, cx| r.refresh_rust_catalog(cx));
+                                } else {
+                                    this.reload_repos(cx);
+                                }
                             })),
                     )
                     .into_any_element()
@@ -872,6 +1032,7 @@ impl ExtensionCatalog {
             .flex_col()
             .gap(u(16.0))
             .pb(u(24.0))
+            .child(engine_card)
             .child(
                 div()
                     .p(u(18.0))
@@ -909,7 +1070,7 @@ impl ExtensionCatalog {
                                 CLR_MUTED
                             }))
                             .child(self.repo_err.clone().unwrap_or_else(|| {
-                                "Kuroha only installs extensions signed with the key a repo had when you added it.".into()
+                                "Supports both Ed25519-signed Kuroha Rust catalogs (index.json) and Mihon/Keiyoushi repos (index.min.json).".into()
                             })),
                     ),
             )

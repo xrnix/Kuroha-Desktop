@@ -1,5 +1,7 @@
-//! Asynchronous JSON-lines RPC bridge to the companion JVM host process.
+//! Hybrid source bridge: in-process pure-Rust `kuroha-sources` + optional on-demand JVM host process.
 
+use crate::services::rust_sources::{RustSourceEngine, is_rust_source_id};
+use crate::store::SourceEngineMode;
 use futures::channel::{mpsc, oneshot};
 use serde_json::{Value, json};
 use std::collections::HashMap;
@@ -28,72 +30,218 @@ impl fmt::Display for BridgeError {
 type ReplyOutcome = Result<Value, BridgeError>;
 type PendingReplies = Arc<Mutex<HashMap<u64, oneshot::Sender<ReplyOutcome>>>>;
 
-pub struct JvmBridge {
-    stdin: Mutex<ChildStdin>,
-    wv_rx: Mutex<Option<mpsc::UnboundedReceiver<Value>>>,
+struct JvmProcess {
+    stdin: ChildStdin,
     pending: PendingReplies,
+    child: Child,
+}
+
+impl Drop for JvmProcess {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+fn spawn_jvm_process(
+    bin: &Path,
+    data_dir: &Path,
+    heap_mb: u32,
+    wv_tx: mpsc::UnboundedSender<Value>,
+) -> std::io::Result<JvmProcess> {
+    let mut proc_cmd = Command::new(bin);
+    if let Some(jre_dir) = bin
+        .parent()
+        .and_then(Path::parent)
+        .map(|dir| dir.join("jre"))
+        .filter(|dir| dir.exists())
+    {
+        proc_cmd.env("JAVA_HOME", jre_dir);
+    }
+    #[cfg(windows)]
+    std::os::windows::process::CommandExt::creation_flags(&mut proc_cmd, 0x0800_0000);
+
+    let heap_flags = format!(
+        "-Xms8m -Xmx{heap_mb}m -XX:+UseSerialGC -XX:MaxHeapFreeRatio=20 -XX:MinHeapFreeRatio=10 -XX:-ShrinkHeapInSteps"
+    );
+    let mut child_proc = proc_cmd
+        .arg(data_dir)
+        .env("KUROHA_BRIDGE_OPTS", heap_flags)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()?;
+
+    let stderr = child_proc.stderr.take().expect("stderr pipe");
+    let stdout = child_proc.stdout.take().expect("stdout pipe");
+    let stdin = child_proc.stdin.take().expect("stdin pipe");
+
+    forward_stderr(stderr);
+    let pending: PendingReplies = Arc::default();
+    route_stdout(stdout, pending.clone(), wv_tx);
+
+    Ok(JvmProcess {
+        stdin,
+        pending,
+        child: child_proc,
+    })
+}
+
+pub struct JvmBridge {
+    bin: PathBuf,
+    host_data_dir: PathBuf,
+    app_data_dir: PathBuf,
+    heap_mb: u32,
+    wv_tx: mpsc::UnboundedSender<Value>,
+    wv_rx: Mutex<Option<mpsc::UnboundedReceiver<Value>>>,
+    jvm: Mutex<Option<JvmProcess>>,
     next_id: AtomicU64,
-    child: Mutex<Child>,
+    rust: Mutex<Option<Arc<RustSourceEngine>>>,
+    mode: Mutex<SourceEngineMode>,
 }
 
 impl JvmBridge {
-    pub fn spawn(bin: &Path, data_dir: &Path, heap_mb: u32) -> std::io::Result<Arc<Self>> {
-        let mut proc_cmd = Command::new(bin);
-        if let Some(jre_dir) = bin
-            .parent()
-            .and_then(Path::parent)
-            .map(|dir| dir.join("jre"))
-            .filter(|dir| dir.exists())
-        {
-            proc_cmd.env("JAVA_HOME", jre_dir);
-        }
-        #[cfg(windows)]
-        std::os::windows::process::CommandExt::creation_flags(&mut proc_cmd, 0x0800_0000);
-
-        let heap_flags = format!(
-            "-Xms8m -Xmx{heap_mb}m -XX:+UseSerialGC -XX:MaxHeapFreeRatio=20 -XX:MinHeapFreeRatio=10 -XX:-ShrinkHeapInSteps"
-        );
-        let mut child_proc = proc_cmd
-            .arg(data_dir)
-            .env("KUROHA_BRIDGE_OPTS", heap_flags)
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()?;
-
-        let stderr = child_proc.stderr.take().expect("stderr pipe");
-        let stdout = child_proc.stdout.take().expect("stdout pipe");
-        let stdin = child_proc.stdin.take().expect("stdin pipe");
-
-        forward_stderr(stderr);
-        let pending: PendingReplies = Arc::default();
+    pub fn new(
+        bin: &Path,
+        host_data_dir: &Path,
+        app_data_dir: &Path,
+        heap_mb: u32,
+        initial_mode: SourceEngineMode,
+    ) -> std::io::Result<Arc<Self>> {
         let (wv_tx, wv_rx) = mpsc::unbounded();
-        route_stdout(stdout, pending.clone(), wv_tx);
-
+        let jvm = if initial_mode.uses_jvm() {
+            Some(spawn_jvm_process(bin, host_data_dir, heap_mb, wv_tx.clone())?)
+        } else {
+            None
+        };
+        let rust = if initial_mode.uses_rust() {
+            Some(Arc::new(RustSourceEngine::new(app_data_dir.to_path_buf())))
+        } else {
+            None
+        };
         Ok(Arc::new(Self {
-            stdin: Mutex::new(stdin),
+            bin: bin.to_path_buf(),
+            host_data_dir: host_data_dir.to_path_buf(),
+            app_data_dir: app_data_dir.to_path_buf(),
+            heap_mb,
+            wv_tx,
             wv_rx: Mutex::new(Some(wv_rx)),
-            pending,
+            jvm: Mutex::new(jvm),
             next_id: AtomicU64::new(1),
-            child: Mutex::new(child_proc),
+            rust: Mutex::new(rust),
+            mode: Mutex::new(initial_mode),
         }))
     }
 
+    pub fn spawn(bin: &Path, data_dir: &Path, heap_mb: u32) -> std::io::Result<Arc<Self>> {
+        Self::new(bin, data_dir, data_dir, heap_mb, SourceEngineMode::Both)
+    }
+
+    pub fn rust_engine(&self) -> Option<Arc<RustSourceEngine>> {
+        self.rust.lock().unwrap().clone()
+    }
+
+    pub fn mode(&self) -> SourceEngineMode {
+        *self.mode.lock().unwrap()
+    }
+
+    pub fn is_jvm_running(&self) -> bool {
+        self.jvm.lock().unwrap().is_some()
+    }
+
+    pub fn set_mode(&self, next: SourceEngineMode) -> Result<(), String> {
+        *self.mode.lock().unwrap() = next;
+
+        // Lazily spin up or completely tear down RustSourceEngine to free 100% of its RAM in JvmOnly mode.
+        {
+            let mut rguard = self.rust.lock().unwrap();
+            if !next.uses_rust() {
+                if let Some(old_engine) = rguard.take() {
+                    old_engine.clear();
+                    std::thread::spawn(move || drop(old_engine));
+                }
+            } else if rguard.is_none() {
+                *rguard = Some(Arc::new(RustSourceEngine::new(self.app_data_dir.clone())));
+            }
+        }
+
+        let mut guard = self.jvm.lock().unwrap();
+        if !next.uses_jvm() {
+            // Immediately terminate JVM process so it consumes 0 MB RAM.
+            if let Some(proc_handle) = guard.take() {
+                drop(proc_handle);
+            }
+            return Ok(());
+        }
+        if guard.is_none() {
+            let spawned = spawn_jvm_process(
+                &self.bin,
+                &self.host_data_dir,
+                self.heap_mb,
+                self.wv_tx.clone(),
+            )
+            .map_err(|e| format!("failed to start JVM bridge: {e}"))?;
+            *guard = Some(spawned);
+        }
+        Ok(())
+    }
+
     pub async fn call(&self, op: &str, mut params: Value) -> ReplyOutcome {
+        if op == "setCookies" {
+            if let Some(url) = params["url"].as_str() {
+                let cookies: Vec<String> = params["cookies"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter_map(|v| v.as_str().map(str::to_string))
+                    .collect();
+                if let Some(rust) = self.rust_engine() {
+                    rust.set_domain_clearance(url, &cookies);
+                }
+            }
+            if !self.is_jvm_running() {
+                return Ok(json!(true));
+            }
+        } else if op == "setUserAgent" {
+            if let (Some(url), Some(ua)) = (params["url"].as_str(), params["userAgent"].as_str()) {
+                if let Some(rust) = self.rust_engine() {
+                    rust.set_user_agent(url, ua.to_string());
+                }
+            }
+            if !self.is_jvm_running() {
+                return Ok(json!(true));
+            }
+        } else if op == "browserOnly" && !self.is_jvm_running() {
+            return Ok(json!(true));
+        }
+
+        if params["source"].as_str().is_some_and(is_rust_source_id) {
+            let Some(rust) = self.rust_engine() else {
+                return Err(BridgeError::Failed(
+                    "Kuroha Rust source engine is disabled (switch Source Engine in Settings)".into(),
+                ));
+            };
+            return rust.call(op, params).await;
+        }
+
         let req_id = self.next_id.fetch_add(1, Ordering::Relaxed);
         params["id"] = req_id.into();
         params["op"] = op.into();
 
         let (tx, rx) = oneshot::channel();
-        self.pending.lock().unwrap().insert(req_id, tx);
-
-        let send_res = {
-            let mut pipe = self.stdin.lock().unwrap();
-            writeln!(pipe, "{params}").and_then(|_| pipe.flush())
-        };
-        if let Err(err) = send_res {
-            self.pending.lock().unwrap().remove(&req_id);
-            return Err(BridgeError::Failed(format!("extension host is not running: {err}")));
+        {
+            let mut guard = self.jvm.lock().unwrap();
+            let Some(proc_handle) = guard.as_mut() else {
+                return Err(BridgeError::Failed(
+                    "Android JVM extension engine is disabled (switch Source Engine in Settings)".into(),
+                ));
+            };
+            proc_handle.pending.lock().unwrap().insert(req_id, tx);
+            let send_res = writeln!(proc_handle.stdin, "{params}").and_then(|_| proc_handle.stdin.flush());
+            if let Err(err) = send_res {
+                proc_handle.pending.lock().unwrap().remove(&req_id);
+                return Err(BridgeError::Failed(format!("extension host is not running: {err}")));
+            }
         }
 
         rx.await
@@ -105,8 +253,10 @@ impl JvmBridge {
     }
 
     pub fn notify(&self, event: &Value) {
-        if let Ok(mut pipe) = self.stdin.lock() {
-            let _ = writeln!(pipe, "{event}").and_then(|_| pipe.flush());
+        if let Ok(mut guard) = self.jvm.lock()
+            && let Some(proc_handle) = guard.as_mut()
+        {
+            let _ = writeln!(proc_handle.stdin, "{event}").and_then(|_| proc_handle.stdin.flush());
         }
     }
 
@@ -117,8 +267,8 @@ impl JvmBridge {
 
 impl Drop for JvmBridge {
     fn drop(&mut self) {
-        if let Ok(mut guard) = self.child.lock() {
-            let _ = guard.kill();
+        if let Ok(mut guard) = self.jvm.lock() {
+            let _ = guard.take();
         }
     }
 }

@@ -5,6 +5,8 @@ edition = "2024"
 
 [dependencies]
 kuroha-media = { path = "../crates/kuroha-media" }
+kuroha-sources = { path = "../crates/kuroha-sources" }
+tokio = { version = "1.43", features = ["rt-multi-thread"] }
 gpui = { git = "https://github.com/Chelys-Bit-Perfect-Player/gpui", rev = "df270126f81f3a1ead91d27591aee61621a7cd5a" }
 # Without font-kit, GPUI on macOS uses a text system that draws nothing.
 gpui_platform = { git = "https://github.com/Chelys-Bit-Perfect-Player/gpui", rev = "df270126f81f3a1ead91d27591aee61621a7cd5a", features = ["font-kit", "wayland", "x11"] }

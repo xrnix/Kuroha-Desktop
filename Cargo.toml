@@ -1,6 +1,6 @@
 [workspace]
 resolver = "2"
-members = ["desktop", "crates/kuroha-media"]
+members = ["desktop", "crates/kuroha-media", "crates/kuroha-sources"]
 
 [profile.release]
 lto = "thin"

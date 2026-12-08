@@ -1,0 +1,28 @@
+[package]
+name = "kuroha-sources"
+version = "0.1.0"
+edition = "2024"
+license = "GPL-3.0-or-later"
+
+[dependencies]
+async-trait = "0.1"
+aes-gcm = "0.10"
+base64 = "0.22"
+cbc = { version = "0.1", features = ["alloc"] }
+aes = "0.8"
+ed25519-dalek = { version = "2.1", features = ["rand_core", "pkcs8"] }
+hex = "0.4"
+hmac = "0.12"
+md-5 = "0.10"
+rand = "0.8"
+regex = "1.11"
+wreq = { version = "6.0.0-rc.31", features = ["cookies", "gzip", "brotli", "deflate"] }
+wreq-util = "3.0.0-rc.14"
+rquickjs = { version = "0.14", features = ["futures", "macro"] }
+scraper = "0.29.0"
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+sha2 = "0.10"
+thiserror = "2.0"
+tokio = { version = "1.43", features = ["full"] }
+url = "2.5"

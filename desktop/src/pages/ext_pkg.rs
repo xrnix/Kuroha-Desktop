@@ -35,6 +35,32 @@ pub struct ExtBundle {
 }
 
 impl ExtBundle {
+    pub fn rust_source(
+        pkg: String,
+        origin_ids: Vec<String>,
+        name: String,
+        langs: Vec<String>,
+        nsfw: bool,
+        mixed: bool,
+        badge_url: String,
+        tier_label: &str,
+    ) -> Self {
+        Self {
+            pkg,
+            name,
+            version: tier_label.to_string(),
+            langs,
+            nsfw,
+            mixed,
+            origin_ids,
+            sites: Vec::new(),
+            site: None,
+            badge_url,
+            jar_url: String::new(),
+            key: String::new(),
+        }
+    }
+
     pub fn orphan(pkg: &str, name: &str, version: &str, langs: Vec<String>) -> Self {
         Self {
             pkg: pkg.into(),

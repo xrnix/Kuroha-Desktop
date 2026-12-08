@@ -546,7 +546,55 @@ impl Root {
     ) -> Self {
         let img_cache = cx.new(|_| TextureCache::new(images::TEXTURE_BUDGET_BYTES));
         let st = cx.new(|_| initial_store);
+        {
+            let quit_store = st.clone();
+            cx.on_app_quit(move |_root, cx| {
+                quit_store.update(cx, |s, _| s.flush_sync());
+                async {}
+            })
+            .detach();
+        }
         sync::run(st.clone(), cx);
+        {
+            let gd_store = st.clone();
+            let should_auto = {
+                let p = gd_store.read(cx).prefs();
+                !p.gdrive_email.is_empty() && p.gdrive_auto_sync_mins > 0
+            };
+            if should_auto {
+                cx.spawn(async move |_, cx| {
+                    loop {
+                        let prep = gd_store.update(cx, |s, cx| {
+                            let p = s.prefs();
+                            if p.gdrive_email.is_empty() || p.gdrive_auto_sync_mins == 0 {
+                                None
+                            } else {
+                                s.prepare_gdrive_sync(cx)
+                            }
+                        });
+                        if let Some((cid, csec, dev, flags, md5s, entries, cats, dir)) = prep {
+                            let res = cx
+                                .background_executor()
+                                .spawn(async move {
+                                    data::gdrive_sync::perform_sync(
+                                        &cid, &csec, &dev, &flags, &md5s, &entries, &cats, &dir,
+                                    )
+                                })
+                                .await;
+                            gd_store.update(cx, |s, cx| s.finish_gdrive_sync(res, cx));
+                        }
+                        let mins = gd_store.read_with(cx, |s, _| s.prefs().gdrive_auto_sync_mins);
+                        if mins < 15 {
+                            break;
+                        }
+                        cx.background_executor()
+                            .timer(std::time::Duration::from_secs((mins as u64) * 60))
+                            .await;
+                    }
+                })
+                .detach();
+            }
+        }
 
         {
             let guard = st.read(cx);
@@ -562,7 +610,7 @@ impl Root {
             });
         }
 
-        let reg = cx.new(|cx| ExtensionRegistry::new(host, data_dir.clone(), cx));
+        let reg = cx.new(|cx| ExtensionRegistry::new(host, data_dir.clone(), st.clone(), cx));
         let repo_list = st.read(cx).repos().to_vec();
         reg.update(cx, |r, cx| r.load_repo_cache(repo_list, cx));
 
@@ -613,8 +661,8 @@ impl Root {
         .detach();
 
         let settings = (tab == Tab::PreferencesView).then(|| {
-            let s = store.clone();
-            cx.new(|cx| settings::PreferencesView::new(s, cx))
+            let (s, r) = (store.clone(), registry.clone());
+            cx.new(|cx| settings::PreferencesView::new(s, r, cx))
         });
         let catalog = (tab == Tab::Extensions).then(|| {
             let (r, s, c) = (registry.clone(), store.clone(), cache.clone());
@@ -765,8 +813,8 @@ impl Root {
                 self.catalog = Some(cx.new(|cx| ExtensionCatalog::new(reg, st, cache, cx)));
             }
             Tab::PreferencesView if self.settings.is_none() => {
-                let st = self.store.clone();
-                self.settings = Some(cx.new(|cx| settings::PreferencesView::new(st, cx)));
+                let (st, reg) = (self.store.clone(), self.registry.clone());
+                self.settings = Some(cx.new(|cx| settings::PreferencesView::new(st, reg, cx)));
             }
             _ => {}
         }
@@ -882,6 +930,31 @@ impl Root {
             root.reader = None;
             reclaim_memory();
             sync::run(root.store.clone(), cx);
+            {
+                let gd_store = root.store.clone();
+                let auto_on = {
+                    let p = gd_store.read(cx).prefs();
+                    !p.gdrive_email.is_empty() && p.gdrive_auto_sync_mins > 0
+                };
+                if auto_on {
+                    if let Some((cid, csec, dev, flags, md5s, entries, cats, dir)) =
+                        gd_store.update(cx, |s, cx| s.prepare_gdrive_sync(cx))
+                    {
+                        cx.spawn(async move |_, cx| {
+                            let res = cx
+                                .background_executor()
+                                .spawn(async move {
+                                    data::gdrive_sync::perform_sync(
+                                        &cid, &csec, &dev, &flags, &md5s, &entries, &cats, &dir,
+                                    )
+                                })
+                                .await;
+                            let _ = gd_store.update(cx, |s, cx| s.finish_gdrive_sync(res, cx));
+                        })
+                        .detach();
+                    }
+                }
+            }
             root.focus.focus(win, cx);
             cx.notify();
         });
@@ -1037,16 +1110,30 @@ impl Render for Root {
 }
 
 pub(crate) fn resolve_data_dir() -> PathBuf {
-    if let Some(env_dir) = std::env::var_os("KUROHA_DATA") {
+    if let Some(env_dir) = std::env::var_os("KUROHA_DATA").filter(|v| !v.is_empty()) {
         return env_dir.into();
     }
     let home_dir = PathBuf::from(std::env::var_os("HOME").unwrap_or_default());
     if cfg!(target_os = "macos") {
         home_dir.join("Library/Application Support/Kuroha")
     } else if cfg!(windows) {
-        PathBuf::from(std::env::var_os("APPDATA").unwrap_or_default()).join("Kuroha")
+        let base = std::env::var_os("APPDATA")
+            .filter(|v| !v.is_empty())
+            .map(PathBuf::from)
+            .or_else(|| {
+                std::env::var_os("USERPROFILE")
+                    .filter(|v| !v.is_empty())
+                    .map(|p| PathBuf::from(p).join("AppData").join("Roaming"))
+            })
+            .or_else(|| std::env::var_os("LOCALAPPDATA").filter(|v| !v.is_empty()).map(PathBuf::from))
+            .unwrap_or_else(|| home_dir.join("AppData").join("Roaming"));
+        base.join("Kuroha")
     } else {
-        home_dir.join(".local/share/kuroha")
+        let base = std::env::var_os("XDG_DATA_HOME")
+            .filter(|v| !v.is_empty())
+            .map(PathBuf::from)
+            .unwrap_or_else(|| home_dir.join(".local/share"));
+        base.join("kuroha")
     }
 }
 
@@ -1085,9 +1172,16 @@ fn main() {
     fonts::choose(&boot_store.prefs().fonts);
     let jvm_heap = boot_store.prefs().host_heap_mb.unwrap_or_else(host::detect_heap_mb);
     let _ = host::ACTIVE_HEAP_MB.set(jvm_heap);
+    let initial_engine = boot_store.prefs().source_engine;
 
-    let bridge = JvmBridge::spawn(&host::launcher_path(), &root_dir.join("host"), jvm_heap)
-        .unwrap_or_else(|err| panic!("start extension host {}: {err}", host::launcher_path().display()));
+    let bridge = JvmBridge::new(
+        &host::launcher_path(),
+        &root_dir.join("host"),
+        &root_dir,
+        jvm_heap,
+        initial_engine,
+    )
+    .unwrap_or_else(|err| panic!("start source bridge {}: {err}", host::launcher_path().display()));
 
     gpui_platform::application().with_assets(EmbeddedAssets).run(move |cx: &mut App| {
         register_bundled_fonts(cx);
