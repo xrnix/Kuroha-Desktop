@@ -92,7 +92,7 @@ jobs:
           cp packaging/icons/kuroha.xrnix.app.png dist/flatpak-stage/
 
           flatpak remote-add --user --if-not-exists flathub https://dl.flathub.org/repo/flathub.flatpakrepo
-          flatpak install --user -y --noninteractive flathub org.gnome.Platform//47 org.gnome.Sdk//47
+          flatpak install --user -y --noninteractive flathub org.gnome.Platform//49 org.gnome.Sdk//49
           flatpak-builder --user --force-clean --repo=repo build-dir packaging/flatpak/kuroha.xrnix.app.yml
           flatpak build-bundle repo "dist/Kuroha-${VER}-linux-x86_64.flatpak" kuroha.xrnix.app
 

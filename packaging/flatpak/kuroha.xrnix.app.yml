@@ -1,6 +1,6 @@
 app-id: kuroha.xrnix.app
 runtime: org.gnome.Platform
-runtime-version: '47'
+runtime-version: '49'
 sdk: org.gnome.Sdk
 command: kuroha-reader
 finish-args:
@@ -13,6 +13,7 @@ finish-args:
   - --talk-name=org.freedesktop.Notifications
   - --filesystem=xdg-download
   - --env=JAVA_HOME=/app/host/jre
+  - --env=WEBKIT_DISABLE_DMABUF_RENDERER=1
 
 modules:
   - name: kuroha

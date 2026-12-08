@@ -969,6 +969,12 @@ pub(crate) mod native {
         if std::env::var_os("WEBKIT_DISABLE_PROCESS_CACHE").is_none() {
             unsafe { std::env::set_var("WEBKIT_DISABLE_PROCESS_CACHE", "1") };
         }
+        // GtkOffscreenWindow does not support OpenGL/EGL contexts; without disabling
+        // WebKitGTK's DMA-BUF renderer, WebKit 2.46+ aborts with SIGTRAP ("GDK is not
+        // able to create a GL context: The current backend does not support OpenGL").
+        if std::env::var_os("WEBKIT_DISABLE_DMABUF_RENDERER").is_none() {
+            unsafe { std::env::set_var("WEBKIT_DISABLE_DMABUF_RENDERER", "1") };
+        }
         if let Err(err) = gtk::init() {
             eprintln!("gtk init failed: {err}");
             return;
