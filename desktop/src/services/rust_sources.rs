@@ -20,6 +20,36 @@ pub const RUST_PKG_PREFIX: &str = "kuroha.rust.";
 pub const RUST_SOURCE_PREFIX: &str = "rs:";
 pub const RUST_REPO_KEY: &str = "kuroha-rust";
 
+fn fetch_catalog_text(url: &str, timeout_secs: u64) -> Result<String, String> {
+    let agent = ureq::Agent::config_builder()
+        .timeout_global(Some(Duration::from_secs(timeout_secs)))
+        .build()
+        .new_agent();
+    let mut resp = agent
+        .get(url)
+        .header("User-Agent", "Kuroha-Desktop/0.8.1")
+        .header("Accept-Encoding", "identity")
+        .call()
+        .map_err(|e| format!("fetch catalog failed: {e}"))?;
+    let bytes = resp
+        .body_mut()
+        .with_config()
+        .limit(64 * 1024 * 1024)
+        .read_to_vec()
+        .map_err(|e| format!("read catalog failed: {e}"))?;
+    let decoded = if bytes.starts_with(&[0x1f, 0x8b]) {
+        use std::io::Read;
+        let mut gz = flate2::read::GzDecoder::new(bytes.as_slice());
+        let mut out = Vec::new();
+        gz.read_to_end(&mut out)
+            .map_err(|e| format!("gunzip catalog failed: {e}"))?;
+        out
+    } else {
+        bytes
+    };
+    String::from_utf8(decoded).map_err(|e| format!("catalog is not valid UTF-8: {e}"))
+}
+
 /// Probe a user-supplied URL to see if it is an Ed25519-signed Kuroha Rust catalog (`SignedIndex`).
 /// Returns `Ok(Some((name, brand_count)))` if verified, `Ok(None)` if it's not a Rust signed index
 /// (so caller can fall back to Mihon/Keiyoushi repo registration), or `Err` if verification failed.
@@ -28,22 +58,10 @@ pub fn probe_signed_repo(url: &str) -> Result<Option<(String, usize)>, String> {
     if target.is_empty() {
         return Ok(None);
     }
-    let agent = ureq::Agent::config_builder()
-        .timeout_global(Some(Duration::from_secs(20)))
-        .build()
-        .new_agent();
-    let body = match agent
-        .get(target)
-        .header("User-Agent", "Kuroha-Desktop/0.8.0")
-        .call()
-    {
-        Ok(mut resp) => resp
-            .body_mut()
-            .with_config()
-            .limit(64 * 1024 * 1024)
-            .read_to_string()
-            .map_err(|e| format!("read catalog failed: {e}"))?,
-        Err(_) => return Ok(None),
+    let body = match fetch_catalog_text(target, 20) {
+        Ok(b) => b,
+        Err(e) if e.starts_with("fetch catalog failed:") => return Ok(None),
+        Err(e) => return Err(e),
     };
     let Ok(val) = serde_json::from_str::<Value>(&body) else {
         return Ok(None);
@@ -167,20 +185,7 @@ impl RustSourceEngine {
             self.clear();
             return Err("No activation link configured".into());
         }
-        let agent = ureq::Agent::config_builder()
-            .timeout_global(Some(Duration::from_secs(30)))
-            .build()
-            .new_agent();
-        let body = agent
-            .get(target)
-            .header("User-Agent", "Kuroha-Desktop/0.8.0")
-            .call()
-            .map_err(|e| format!("fetch catalog failed: {e}"))?
-            .body_mut()
-            .with_config()
-            .limit(64 * 1024 * 1024)
-            .read_to_string()
-            .map_err(|e| format!("read catalog failed: {e}"))?;
+        let body = fetch_catalog_text(target, 30)?;
         self.install_signed_json(&body, true)
     }
 
