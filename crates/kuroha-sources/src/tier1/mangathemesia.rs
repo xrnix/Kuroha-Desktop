@@ -16,6 +16,7 @@ fn base(cfg: &SourceConfig) -> &str {
 pub async fn popular(http: &HttpClient, cfg: &SourceConfig, page: u32) -> Result<Vec<Manga>> {
     let url = if let Some(tmpl) = &cfg.selectors.popular_url {
         tmpl.replace("{base_url}", base(cfg))
+            .replace("{base}", base(cfg))
             .replace("{page}", &page.to_string())
     } else {
         format!("{}/manga/?page={page}&order=popular", base(cfg))

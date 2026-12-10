@@ -85,6 +85,9 @@ async fn fetch_list(
     {
         Ok(t) => t,
         Err(SourceError::HttpStatus { status: 404, .. }) => {
+            if page > 1 {
+                return Ok(vec![]);
+            }
             let fallback_url = format!("{}/", cfg.base_url.trim_end_matches('/'));
             http.get_text(&fallback_url, &cfg.headers, Some(&cfg.base_url))
                 .await?
@@ -98,6 +101,9 @@ async fn fetch_list(
                 return Ok(out);
             }
         }
+    }
+    if page > 1 {
+        return Ok(vec![]);
     }
     // Some deployments serve the full page instead of the Ajax fragment.
     let doc = parse_html(&text);

@@ -12,7 +12,10 @@ fn lang_param(lang: &str) -> &str {
     if lang == "all" { "en" } else { lang }
 }
 
-pub async fn popular(http: &HttpClient, cfg: &SourceConfig, _page: u32) -> Result<Vec<Manga>> {
+pub async fn popular(http: &HttpClient, cfg: &SourceConfig, page: u32) -> Result<Vec<Manga>> {
+    if page > 1 {
+        return Ok(vec![]);
+    }
     let b = base(cfg);
     let url = format!("{b}/titles/popular/?p=m&l={}", lang_param(&cfg.lang));
     let html = http.get_text(&url, &cfg.headers, Some(b)).await?;

@@ -20,7 +20,10 @@ fn resolve_url(b: &str, href: &str) -> String {
     }
 }
 
-pub async fn popular(http: &HttpClient, cfg: &SourceConfig, _page: u32) -> Result<Vec<Manga>> {
+pub async fn popular(http: &HttpClient, cfg: &SourceConfig, page: u32) -> Result<Vec<Manga>> {
+    if page > 1 {
+        return Ok(vec![]);
+    }
     let b = base(cfg);
     let mut cover_url = None;
     let mut description = None;

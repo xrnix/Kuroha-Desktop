@@ -1,8 +1,9 @@
 use crate::error::{Result, SourceError};
 use crate::html::{
     collect_chapter_links, collect_manga_cards, collect_page_images, doc_first_text,
-    extract_chapter_number, extract_image_attr, first_attr, first_text, looks_like_chapter_url,
-    meta_description, meta_image, meta_title, parse_html, resolve_url, select, select_in,
+    extract_chapter_number, extract_image_attr, first_attr, first_text, is_junk_cover_image,
+    looks_like_chapter_url, meta_description, meta_image, meta_title, parse_html, resolve_url,
+    select, select_in,
 };
 use crate::http::HttpClient;
 use crate::model::{Chapter, Manga, Page, SearchFilters, SourceConfig};
@@ -14,6 +15,7 @@ fn base(cfg: &SourceConfig) -> &str {
 pub async fn popular(http: &HttpClient, cfg: &SourceConfig, page: u32) -> Result<Vec<Manga>> {
     let url = if let Some(tmpl) = &cfg.selectors.popular_url {
         tmpl.replace("{base_url}", base(cfg))
+            .replace("{base}", base(cfg))
             .replace("{page}", &page.to_string())
     } else {
         format!("{}/manga/page/{page}/?m_orderby=views", base(cfg))
@@ -190,8 +192,10 @@ fn parse_listing(html: &str, cfg: &SourceConfig) -> Vec<Manga> {
         }
         let cover_url = select_in(el, cover_sel)
             .into_iter()
-            .next()
-            .and_then(|img| extract_image_attr(img, &cfg.image_attrs, &cfg.base_url));
+            .find_map(|img| {
+                extract_image_attr(img, &cfg.image_attrs, &cfg.base_url)
+                    .filter(|u| !is_junk_cover_image(u))
+            });
         out.push(Manga {
             id: url.clone(),
             title,
@@ -241,8 +245,10 @@ pub async fn details(http: &HttpClient, cfg: &SourceConfig, url: &str) -> Result
             .unwrap_or("div.summary_image img"),
     )
     .into_iter()
-    .next()
-    .and_then(|img| extract_image_attr(img, &cfg.image_attrs, &cfg.base_url))
+    .find_map(|img| {
+        extract_image_attr(img, &cfg.image_attrs, &cfg.base_url)
+            .filter(|u| !is_junk_cover_image(u))
+    })
     .or_else(|| meta_image(&doc, &cfg.base_url));
     let genres = select(
         &doc,

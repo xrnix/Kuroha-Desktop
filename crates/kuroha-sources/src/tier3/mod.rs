@@ -400,6 +400,19 @@ async fn run_js_call(
 }
 
 fn hydrate_listing_covers(items: &mut [Manga], cfg: &SourceConfig, meta: &JsCallMeta) {
+    // First normalize relative/non-ASCII URLs and clear junk covers (SVG/favicon/logo)
+    for m in items.iter_mut() {
+        if let Some(cov) = m.cover_url.take() {
+            if let Some(resolved) = resolve_url(&cfg.base_url, &cov) {
+                if !is_junk_cover_image(&resolved) {
+                    m.cover_url = Some(resolved);
+                }
+            }
+        }
+        if let Some(resolved_u) = resolve_url(&cfg.base_url, &m.url) {
+            m.url = resolved_u;
+        }
+    }
     if items.iter().all(|m| m.cover_url.is_some()) {
         return;
     }
@@ -507,6 +520,22 @@ pub async fn popular(http: &HttpClient, cfg: &SourceConfig, page: u32) -> Result
     let mut items: Vec<Manga> = serde_json::from_str(&raw)
         .map_err(|e| SourceError::ParseMismatch(format!("QuickJS popular JSON invalid: {e}")))?;
     hydrate_listing_covers(&mut items, cfg, &meta);
+    if !items.is_empty() && items[0].cover_url.is_none() {
+        let mut hydrated = 0usize;
+        for m in items.iter_mut() {
+            if hydrated >= 3 {
+                break;
+            }
+            if m.cover_url.is_none() {
+                if let Ok(d) = details(http, cfg, &m.url).await {
+                    if let Some(c) = d.cover_url.filter(|u| !is_junk_cover_image(u)) {
+                        m.cover_url = Some(c);
+                    }
+                }
+                hydrated += 1;
+            }
+        }
+    }
     Ok(items)
 }
 
@@ -530,15 +559,18 @@ pub async fn details(http: &HttpClient, cfg: &SourceConfig, url: &str) -> Result
     let (raw, meta) = run_js_call(http, cfg, "details", &arg).await?;
     let mut manga: Manga = serde_json::from_str(&raw)
         .map_err(|e| SourceError::ParseMismatch(format!("QuickJS details JSON invalid: {e}")))?;
-    if let Some(cov) = manga.cover_url.as_deref() {
-        if !cov.starts_with("http://") && !cov.starts_with("https://") {
-            manga.cover_url = resolve_url(&cfg.base_url, cov);
+    if let Some(cov) = manga.cover_url.take() {
+        if let Some(resolved) = resolve_url(&cfg.base_url, &cov) {
+            if !is_junk_cover_image(&resolved) {
+                manga.cover_url = Some(resolved);
+            }
         }
     }
     if manga.cover_url.is_none() {
         if let Some((_, html)) = meta.fetched_html.last() {
             let doc = parse_html(html);
             manga.cover_url = meta_image(&doc, &cfg.base_url)
+                .filter(|u| !is_junk_cover_image(u))
                 .or_else(|| first_content_image(&doc, &cfg.base_url, &cfg.image_attrs));
         }
     }
@@ -550,6 +582,11 @@ pub async fn chapters(http: &HttpClient, cfg: &SourceConfig, url: &str) -> Resul
     let (raw, meta) = run_js_call(http, cfg, "chapters", &arg).await?;
     let mut out: Vec<Chapter> = serde_json::from_str(&raw)
         .map_err(|e| SourceError::ParseMismatch(format!("QuickJS chapters JSON invalid: {e}")))?;
+    for c in out.iter_mut() {
+        if let Some(resolved) = resolve_url(&cfg.base_url, &c.url) {
+            c.url = resolved;
+        }
+    }
     if out.is_empty() {
         if let Some((_, html)) = meta.fetched_html.last() {
             let doc = parse_html(html);
@@ -573,6 +610,12 @@ pub async fn pages(http: &HttpClient, cfg: &SourceConfig, url: &str) -> Result<V
     let (raw, meta) = run_js_call(http, cfg, "pages", &arg).await?;
     let mut out: Vec<Page> = serde_json::from_str(&raw)
         .map_err(|e| SourceError::ParseMismatch(format!("QuickJS pages JSON invalid: {e}")))?;
+    for p in out.iter_mut() {
+        if let Some(resolved) = resolve_url(&cfg.base_url, &p.image_url) {
+            p.image_url = resolved;
+        }
+    }
+    out.retain(|p| !p.image_url.is_empty() && !is_junk_cover_image(&p.image_url));
     if out.is_empty() {
         if let Some((_, html)) = meta.fetched_html.last() {
             let doc = parse_html(html);

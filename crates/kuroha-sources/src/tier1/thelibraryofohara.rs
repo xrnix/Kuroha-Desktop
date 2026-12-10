@@ -35,7 +35,10 @@ fn parse_categories(html: &str, cfg: &SourceConfig) -> Vec<Manga> {
     out
 }
 
-pub async fn popular(http: &HttpClient, cfg: &SourceConfig, _page: u32) -> Result<Vec<Manga>> {
+pub async fn popular(http: &HttpClient, cfg: &SourceConfig, page: u32) -> Result<Vec<Manga>> {
+    if page > 1 {
+        return Ok(vec![]);
+    }
     let html = http
         .get_text(&cfg.base_url, &cfg.headers, None)
         .await?;

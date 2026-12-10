@@ -71,7 +71,10 @@ fn parse_list(cfg: &SourceConfig, html: &str) -> Vec<Manga> {
     out
 }
 
-pub async fn popular(http: &HttpClient, cfg: &SourceConfig, _page: u32) -> Result<Vec<Manga>> {
+pub async fn popular(http: &HttpClient, cfg: &SourceConfig, page: u32) -> Result<Vec<Manga>> {
+    if page > 1 {
+        return Ok(vec![]);
+    }
     let url = format!("{}/{}/webtoon/ranking", base(cfg), site_lang(cfg));
     let html = http
         .get_text(&url, &headers(cfg), Some(&cfg.base_url))

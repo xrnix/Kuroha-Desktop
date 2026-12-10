@@ -17,7 +17,10 @@ fn resolve_url(b: &str, href: &str) -> String {
     }
 }
 
-pub async fn popular(http: &HttpClient, cfg: &SourceConfig, _page: u32) -> Result<Vec<Manga>> {
+pub async fn popular(http: &HttpClient, cfg: &SourceConfig, page: u32) -> Result<Vec<Manga>> {
+    if page > 1 {
+        return Ok(vec![]);
+    }
     let b = base(cfg);
     let url = format!("{b}/projects");
     let html = http.get_text(&url, &cfg.headers, Some(b)).await?;

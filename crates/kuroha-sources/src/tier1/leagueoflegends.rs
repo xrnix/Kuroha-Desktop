@@ -103,7 +103,10 @@ fn find_comic(hub: &Value, slug: &str) -> Option<Manga> {
     all_comics(hub).into_iter().find(|m| m.url == slug)
 }
 
-pub async fn popular(http: &HttpClient, cfg: &SourceConfig, _page: u32) -> Result<Vec<Manga>> {
+pub async fn popular(http: &HttpClient, cfg: &SourceConfig, page: u32) -> Result<Vec<Manga>> {
+    if page > 1 {
+        return Ok(vec![]);
+    }
     let url = format!("{}/{}/comics/index.json", MEEPS, site_lang(cfg));
     let body = http.get_text(&url, &headers(), None).await?;
     let hub: Value = serde_json::from_str(&body)

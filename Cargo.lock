@@ -3982,7 +3982,7 @@ dependencies = [
 
 [[package]]
 name = "kuroha-media"
-version = "0.8.1"
+version = "0.8.2"
 dependencies = [
  "avif-decode",
  "fast_image_resize",
@@ -4004,7 +4004,7 @@ dependencies = [
 
 [[package]]
 name = "kuroha-reader"
-version = "0.8.1"
+version = "0.8.2"
 dependencies = [
  "async-lock",
  "avif-decode",
@@ -4065,6 +4065,7 @@ dependencies = [
  "base64 0.22.1",
  "cbc 0.1.2",
  "ed25519-dalek",
+ "flate2",
  "hex",
  "hmac",
  "md-5",

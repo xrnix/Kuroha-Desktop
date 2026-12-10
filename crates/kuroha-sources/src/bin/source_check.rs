@@ -26,16 +26,48 @@ struct SourceReport {
     base_url: String,
     ok: bool,
     popular_ok: bool,
+    listing_unique_ok: bool,
     latest_ok: bool,
     pagination_ok: bool,
+    pagination_repeats: bool,
     cover_ok: bool,
     search_ok: bool,
     details_ok: bool,
     chapters_ok: bool,
+    chapters_valid_ok: bool,
     pages_ok: bool,
     page_image_ok: bool,
     first_error: Option<String>,
     elapsed_ms: u128,
+}
+
+fn norm_url(u: &str) -> String {
+    u.trim().trim_end_matches('/').to_lowercase()
+}
+
+fn is_bogus_chapter(ch: &kuroha_sources::model::Chapter, base_url: &str) -> bool {
+    let u = norm_url(&ch.url);
+    let b = norm_url(base_url);
+    if u.is_empty() || u == b || u.starts_with('#') || u.starts_with("javascript:") {
+        return true;
+    }
+    let bad_paths = [
+        "/login", "/register", "/signup", "/bookmark", "/genre/", "/genres/",
+        "/tag/", "/tags/", "/category/", "/author/", "/search", "/contact",
+        "/dmca", "/privacy", "/terms", "/about", "/discord", "/faq",
+        "/manga-list", "/popular", "/latest", "/history", "/profile",
+    ];
+    if bad_paths.iter().any(|p| u.contains(p)) {
+        return true;
+    }
+    let name = ch.name.trim().to_lowercase();
+    let bad_names = [
+        "home", "login", "sign in", "register", "sign up", "bookmark",
+        "bookmarks", "next", "prev", "previous", "manga list", "latest",
+        "popular", "comments", "discord", "contact", "dmca", "privacy",
+        "about", "search", "genres", "random", "filter",
+    ];
+    bad_names.iter().any(|bn| name == *bn)
 }
 
 async fn check_one(reg: &SourceRegistry, id: &str, verbose: bool) -> SourceReport {
@@ -52,12 +84,15 @@ async fn check_one(reg: &SourceRegistry, id: &str, verbose: bool) -> SourceRepor
             base_url: String::new(),
             ok: false,
             popular_ok: false,
+            listing_unique_ok: false,
             latest_ok: false,
             pagination_ok: false,
+            pagination_repeats: false,
             cover_ok: false,
             search_ok: false,
             details_ok: false,
             chapters_ok: false,
+            chapters_valid_ok: false,
             pages_ok: false,
             page_image_ok: false,
             first_error: Some("not found".into()),
@@ -80,12 +115,15 @@ async fn check_one(reg: &SourceRegistry, id: &str, verbose: bool) -> SourceRepor
         base_url: cfg.base_url.clone(),
         ok: false,
         popular_ok: false,
+        listing_unique_ok: false,
         latest_ok: false,
         pagination_ok: false,
+        pagination_repeats: false,
         cover_ok: false,
         search_ok: false,
         details_ok: false,
         chapters_ok: false,
+        chapters_valid_ok: false,
         pages_ok: false,
         page_image_ok: false,
         first_error: None,
@@ -146,6 +184,30 @@ async fn check_one(reg: &SourceRegistry, id: &str, verbose: bool) -> SourceRepor
         return rep;
     };
 
+    // 1b. Listing uniqueness (catch repeated single manga or heavy duplicate cards)
+    let p1_urls: std::collections::HashSet<String> =
+        pop_list.iter().map(|m| norm_url(&m.url)).collect();
+    let unique_ok = if pop_list.len() >= 2 {
+        p1_urls.len() >= 2 && p1_urls.len() * 4 >= pop_list.len() * 3
+    } else {
+        true
+    };
+    rep.listing_unique_ok = unique_ok;
+    if !unique_ok {
+        set_err(format!(
+            "listing_dupes: only {}/{} unique URLs in page 1",
+            p1_urls.len(),
+            pop_list.len()
+        ));
+        if verbose {
+            println!(
+                "✗ Listing uniqueness       —  (only {}/{} unique URLs in page 1)",
+                p1_urls.len(),
+                pop_list.len()
+            );
+        }
+    }
+
     // 2. Latest listing
     let t0 = Instant::now();
     let latest_f = SearchFilters {
@@ -164,17 +226,44 @@ async fn check_one(reg: &SourceRegistry, id: &str, verbose: bool) -> SourceRepor
         println!("✗ Latest listing      {:>8}  (empty/err)", fmt_ms(t0.elapsed().as_millis()));
     }
 
-    // 3. Pagination (page 2)
+    // 3. Pagination (page 2) — verify page 2 does NOT repeat page 1!
     let t0 = Instant::now();
     if let Ok(Ok(list)) = tokio::time::timeout(STEP_TIMEOUT, src.popular(2)).await {
         if !list.is_empty() {
-            rep.pagination_ok = true;
-            if verbose {
-                println!("✓ Pagination          {:>8}  (page 2: {} items)", fmt_ms(t0.elapsed().as_millis()), list.len());
+            let p2_urls: std::collections::HashSet<String> =
+                list.iter().map(|m| norm_url(&m.url)).collect();
+            let overlap = p2_urls.iter().filter(|u| p1_urls.contains(*u)).count();
+            let repeats = !p2_urls.is_empty() && overlap * 10 >= p2_urls.len() * 7;
+            if repeats {
+                rep.pagination_repeats = true;
+                set_err(format!(
+                    "pagination_repeats: page 2 overlaps {}/{} items with page 1",
+                    overlap,
+                    p2_urls.len()
+                ));
+                if verbose {
+                    println!(
+                        "✗ Pagination          {:>8}  (REPEATS page 1: {}/{} overlap)",
+                        fmt_ms(t0.elapsed().as_millis()),
+                        overlap,
+                        p2_urls.len()
+                    );
+                }
+            } else {
+                rep.pagination_ok = true;
+                if verbose {
+                    println!(
+                        "✓ Pagination          {:>8}  (page 2: {} items, {}/{} overlap)",
+                        fmt_ms(t0.elapsed().as_millis()),
+                        list.len(),
+                        overlap,
+                        p2_urls.len()
+                    );
+                }
             }
         }
     }
-    if !rep.pagination_ok && verbose {
+    if !rep.pagination_ok && !rep.pagination_repeats && verbose {
         println!("✗ Pagination          {:>8}  (empty/err)", fmt_ms(t0.elapsed().as_millis()));
     }
 
@@ -303,11 +392,36 @@ async fn check_one(reg: &SourceRegistry, id: &str, verbose: bool) -> SourceRepor
         if let Ok(Ok(chaps)) = tokio::time::timeout(STEP_TIMEOUT, src.chapters(&candidate.url)).await {
             if !chaps.is_empty() {
                 rep.chapters_ok = true;
+                let bogus_count = chaps
+                    .iter()
+                    .filter(|c| is_bogus_chapter(c, &cfg.base_url))
+                    .count();
+                let uniq_ch: std::collections::HashSet<String> =
+                    chaps.iter().map(|c| norm_url(&c.url)).collect();
+                let self_link_many = chaps.len() >= 2
+                    && norm_url(&chaps[0].url) == norm_url(&candidate.url);
+                let valid = bogus_count * 10 <= chaps.len() * 3
+                    && (chaps.len() < 2 || uniq_ch.len() * 10 >= chaps.len() * 7)
+                    && !self_link_many;
+                rep.chapters_valid_ok = valid;
+                if !valid {
+                    set_err(format!(
+                        "false_chapters: bogus={}/{}, uniq={}/{}, #1={:?}",
+                        bogus_count,
+                        chaps.len(),
+                        uniq_ch.len(),
+                        chaps.len(),
+                        chaps[0].name
+                    ));
+                }
                 if verbose {
                     println!(
-                        "✓ Chapters            {:>8}  ({} chapters, #1: {:?})",
+                        "{} Chapters            {:>8}  ({} chapters, bogus={}, uniq={}, #1: {:?})",
+                        if valid { "✓" } else { "✗" },
                         fmt_ms(t0.elapsed().as_millis()),
                         chaps.len(),
+                        bogus_count,
+                        uniq_ch.len(),
                         chaps[0].name
                     );
                 }
@@ -390,10 +504,13 @@ async fn check_one(reg: &SourceRegistry, id: &str, verbose: bool) -> SourceRepor
     }
 
     rep.ok = rep.popular_ok
+        && rep.listing_unique_ok
+        && !rep.pagination_repeats
         && rep.cover_ok
         && rep.search_ok
         && rep.details_ok
         && rep.chapters_ok
+        && rep.chapters_valid_ok
         && rep.pages_ok
         && rep.page_image_ok;
     rep.elapsed_ms = start.elapsed().as_millis();
@@ -417,13 +534,17 @@ async fn main() {
     };
 
     let mode_en = args.iter().any(|a| a == "--en");
-    let mode_brands = args.iter().any(|a| a == "--brands" || a == "--all");
+    let mode_standalone = args.iter().any(|a| a == "--standalone");
+    let mode_brands = args.iter().any(|a| a == "--brands" || a == "--all") || mode_standalone;
 
     if mode_en || mode_brands {
         // Deduplicate by lowercase brand name, preferring English (`en`) entry
         let mut by_brand: BTreeMap<String, String> = BTreeMap::new();
         for cfg in reg.configs() {
             if mode_en && !cfg.lang.eq_ignore_ascii_case("en") {
+                continue;
+            }
+            if mode_standalone && cfg.requires_webview {
                 continue;
             }
             let key = cfg.name.trim().to_lowercase();

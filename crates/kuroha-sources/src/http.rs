@@ -149,6 +149,35 @@ impl HttpClient {
         })
     }
 
+    fn lookup_clearance<'a>(
+        guard: &'a HashMap<String, (String, String)>,
+        host: &str,
+    ) -> Option<&'a (String, String)> {
+        if let Some(found) = guard.get(host) {
+            return Some(found);
+        }
+        if let Some(stripped) = host.strip_prefix("www.") {
+            if let Some(found) = guard.get(stripped) {
+                return Some(found);
+            }
+        } else {
+            let www = format!("www.{host}");
+            if let Some(found) = guard.get(&www) {
+                return Some(found);
+            }
+        }
+        let mut candidate = host;
+        while let Some((_, parent)) = candidate.split_once('.') {
+            if parent.contains('.') {
+                if let Some(found) = guard.get(parent) {
+                    return Some(found);
+                }
+            }
+            candidate = parent;
+        }
+        None
+    }
+
     fn has_clearance(&self, url: &str) -> bool {
         let Some(host) = Url::parse(url)
             .ok()
@@ -159,25 +188,24 @@ impl HttpClient {
         let Ok(guard) = self.clearance.read() else {
             return false;
         };
-        if guard.contains_key(&host) {
-            return true;
-        }
-        let mut candidate = host.as_str();
-        while let Some((_, parent)) = candidate.split_once('.') {
-            if parent.contains('.') && guard.contains_key(parent) {
-                return true;
-            }
-            candidate = parent;
-        }
-        false
+        Self::lookup_clearance(&guard, &host).is_some()
     }
 
     fn active_client(&self, url: &str) -> &Client {
-        if self.has_clearance(url) {
-            self.fallback_client()
-        } else {
-            &self.client
+        if let Some(host) = Url::parse(url)
+            .ok()
+            .and_then(|u| u.host_str().map(|s| s.to_ascii_lowercase()))
+        {
+            if let Ok(guard) = self.clearance.read() {
+                if let Some((_cookie, ua)) = Self::lookup_clearance(&guard, &host) {
+                    if ua.contains("iPhone") || ua.contains("iPad") {
+                        return self.fallback_client();
+                    }
+                    return &self.client;
+                }
+            }
         }
+        &self.client
     }
 
     async fn try_solve_cloudflare(&self, url: &str) -> bool {
@@ -255,7 +283,7 @@ impl HttpClient {
         let host = url::Url::parse(url_or_host)
             .ok()
             .and_then(|u| u.host_str().map(|s| s.to_ascii_lowercase()))
-            .unwrap_or_else(|| url_or_host.to_ascii_lowercase());
+            .unwrap_or_else(|| url_or_host.trim_start_matches('.').to_ascii_lowercase());
         if let Ok(mut guard) = self.clearance.write() {
             guard.insert(host, (cookie_header, user_agent));
         }
@@ -285,22 +313,7 @@ impl HttpClient {
             .and_then(|u| u.host_str().map(|s| s.to_ascii_lowercase()))
         {
             if let Ok(guard) = self.clearance.read() {
-                let mut lookup = guard.get(&host);
-                if lookup.is_none() {
-                    // Cloudflare clearance cookies are normally scoped to the
-                    // registrable domain; reuse a parent-host clearance for CDNs.
-                    let mut candidate = host.as_str();
-                    while let Some((_, parent)) = candidate.split_once('.') {
-                        if parent.contains('.') {
-                            if let Some(found) = guard.get(parent) {
-                                lookup = Some(found);
-                                break;
-                            }
-                        }
-                        candidate = parent;
-                    }
-                }
-                if let Some((cookie, ua)) = lookup {
+                if let Some((cookie, ua)) = Self::lookup_clearance(&guard, &host) {
                     if let Ok(hv) = HeaderValue::from_str(cookie) {
                         map.insert(COOKIE, hv);
                     }
@@ -309,13 +322,15 @@ impl HttpClient {
                     {
                         map.insert(USER_AGENT, hv);
                     }
-                    // Match iOS Safari document Accept header when using cfsolve clearance
-                    map.insert(
-                        ACCEPT,
-                        HeaderValue::from_static(
-                            "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
-                        ),
-                    );
+                    // Match iOS Safari document Accept header only when using iOS/cfsolve clearance
+                    if ua.contains("iPhone") || ua.contains("iPad") {
+                        map.insert(
+                            ACCEPT,
+                            HeaderValue::from_static(
+                                "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+                            ),
+                        );
+                    }
                 }
             }
         }
@@ -399,6 +414,31 @@ impl HttpClient {
                 message: e.to_string(),
                 is_dns: false,
             })
+    }
+
+    pub async fn get_bytes_and_header(
+        &self,
+        url: &str,
+        headers: &HashMap<String, String>,
+        referer: Option<&str>,
+        header_name: &str,
+    ) -> Result<(Vec<u8>, Option<String>)> {
+        let resp = self.send_get(url, headers, referer).await?;
+        let hdr_val = resp
+            .headers()
+            .get(header_name)
+            .and_then(|v| v.to_str().ok())
+            .map(|s| s.to_string());
+        let bytes = resp
+            .bytes()
+            .await
+            .map(|b| b.to_vec())
+            .map_err(|e| SourceError::Network {
+                url: url.to_string(),
+                message: e.to_string(),
+                is_dns: false,
+            })?;
+        Ok((bytes, hdr_val))
     }
 
     pub async fn get_json<T: serde::de::DeserializeOwned>(
@@ -561,7 +601,8 @@ impl HttpClient {
         for (k, v) in &page.headers {
             merged.insert(k.clone(), v.clone());
         }
-        let req_url = page.image_url.split('#').next().unwrap_or(&page.image_url).to_string();
+        let raw_url = page.image_url.split('#').next().unwrap_or(&page.image_url);
+        let req_url = crate::html::resolve_url(base_url, raw_url).unwrap_or_else(|| raw_url.to_string());
         let is_mangadex_cdn = req_url.contains("uploads.mangadex.org") || req_url.contains(".mangadex.network");
         let referer = if is_mangadex_cdn {
             None

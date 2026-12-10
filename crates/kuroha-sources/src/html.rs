@@ -295,7 +295,7 @@ pub fn is_junk_cover_image(url: &str) -> bool {
         || [
             "logo", "icon", "favicon", "avatar", "loader", "spinner", "discord", "banner",
             "badge", "flag-", "/flags/", "placeholder", "no-image", "pixel", "1x1", "transparent",
-            "blank", "gravatar", "emoji", "sprite",
+            "blank", "gravatar", "emoji", "sprite", "dflazy",
         ]
         .iter()
         .any(|needle| lower.contains(needle))
@@ -430,6 +430,7 @@ pub fn collect_chapter_links(doc: &Html, base_url: &str, page_url: &str) -> Vec<
             continue;
         }
         let lower = url.to_ascii_lowercase();
+        let trimmed_lower = lower.trim_end_matches('/');
         if lower.contains("/genre")
             || lower.contains("-genre")
             || lower.contains("/tag")
@@ -440,6 +441,11 @@ pub fn collect_chapter_links(doc: &Html, base_url: &str, page_url: &str) -> Vec<
             || lower.contains("/register")
             || lower.contains("/search")
             || lower.contains("/page/")
+            || trimmed_lower.ends_with("/chapters")
+            || trimmed_lower.ends_with("/chapters/added")
+            || trimmed_lower.ends_with("/chapters/latest")
+            || trimmed_lower.ends_with("/chapters/recent")
+            || trimmed_lower.ends_with("/chapters/popular")
             || lower.contains("facebook.com")
             || lower.contains("twitter.com")
             || lower.contains("discord.")
@@ -471,11 +477,24 @@ pub fn collect_chapter_links(doc: &Html, base_url: &str, page_url: &str) -> Vec<
         if !href_hint && !chapter_hint_re().is_match(&name) {
             continue;
         }
-        // Avoid treating nav menu labels ("Read Manga", "Chapter List", "Manga List") as chapter links.
+        // Avoid treating nav menu / CTA button labels ("Read", "Read First", "Chapter List") as chapter links.
         let name_low = name.trim().to_ascii_lowercase();
         if matches!(
             name_low.as_str(),
-            "read manga" | "chapter list" | "chapters" | "all chapters" | "manga list"
+            "read"
+                | "read first"
+                | "read last"
+                | "read now"
+                | "read online"
+                | "read manga"
+                | "start reading"
+                | "continue reading"
+                | "first chapter"
+                | "last chapter"
+                | "chapter list"
+                | "chapters"
+                | "all chapters"
+                | "manga list"
         ) || (!href_hint && name.len() < 2)
         {
             continue;

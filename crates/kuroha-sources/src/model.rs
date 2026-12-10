@@ -183,6 +183,7 @@ pub enum CmsEngine {
     NineHentai,
     Mangatown,
     Tapas,
+    Comix,
 }
 
 /// Optional CSS selector / path overrides for Tier 1 CMS engines.

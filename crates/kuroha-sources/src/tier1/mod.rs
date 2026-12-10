@@ -6,6 +6,7 @@ pub mod cinblue;
 pub mod comicfury;
 pub mod comiciviewer;
 pub mod comicomoe;
+pub mod comix;
 pub mod dbmultiverse;
 pub mod duckscans;
 pub mod fsicomics;
@@ -132,6 +133,7 @@ pub async fn popular(http: &HttpClient, cfg: &SourceConfig, page: u32) -> Result
         CmsEngine::NineHentai => ninehentai::popular(http, cfg, page).await,
         CmsEngine::Mangatown => mangatown::popular(http, cfg, page).await,
         CmsEngine::Tapas => tapas::popular(http, cfg, page).await,
+        CmsEngine::Comix => comix::popular(http, cfg, page).await,
         other => html_cms::popular(http, cfg, other, page).await,
     }
 }
@@ -201,6 +203,7 @@ pub async fn search(
         CmsEngine::NineHentai => ninehentai::search(http, cfg, query, page).await,
         CmsEngine::Mangatown => mangatown::search(http, cfg, query, page).await,
         CmsEngine::Tapas => tapas::search(http, cfg, query, page).await,
+        CmsEngine::Comix => comix::search(http, cfg, query, page, filters).await,
         other => html_cms::search(http, cfg, other, query, page).await,
     }
 }
@@ -270,6 +273,7 @@ pub async fn details(http: &HttpClient, cfg: &SourceConfig, url: &str) -> Result
         CmsEngine::NineHentai => ninehentai::details(http, cfg, url).await,
         CmsEngine::Mangatown => mangatown::details(http, cfg, url).await,
         CmsEngine::Tapas => tapas::details(http, cfg, url).await,
+        CmsEngine::Comix => comix::details(http, cfg, url).await,
         other => html_cms::details(http, cfg, other, url).await,
     }
 }
@@ -339,6 +343,7 @@ pub async fn chapters(http: &HttpClient, cfg: &SourceConfig, url: &str) -> Resul
         CmsEngine::NineHentai => ninehentai::chapters(http, cfg, url).await,
         CmsEngine::Mangatown => mangatown::chapters(http, cfg, url).await,
         CmsEngine::Tapas => tapas::chapters(http, cfg, url).await,
+        CmsEngine::Comix => comix::chapters(http, cfg, url).await,
         other => html_cms::chapters(http, cfg, other, url).await,
     }
 }
@@ -408,6 +413,7 @@ pub async fn pages(http: &HttpClient, cfg: &SourceConfig, url: &str) -> Result<V
         CmsEngine::NineHentai => ninehentai::pages(http, cfg, url).await,
         CmsEngine::Mangatown => mangatown::pages(http, cfg, url).await,
         CmsEngine::Tapas => tapas::pages(http, cfg, url).await,
+        CmsEngine::Comix => comix::pages(http, cfg, url).await,
         other => html_cms::pages(http, cfg, other, url).await,
     }
 }

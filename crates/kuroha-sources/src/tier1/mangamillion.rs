@@ -282,7 +282,9 @@ pub async fn popular(
     cfg: &SourceConfig,
     page: u32,
 ) -> Result<Vec<Manga>> {
-    let _ = page;
+    if page > 1 {
+        return Ok(vec![]);
+    }
     let path = format!("/manga_list?{}", page_query(cfg));
     let bytes = api_get(http, cfg, &path).await?;
     let all = pb_bytes(&bytes, 22)

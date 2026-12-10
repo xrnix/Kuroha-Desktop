@@ -61,7 +61,10 @@ fn resolve_with_lang(b: &str, il: &str, href: &str) -> String {
     }
 }
 
-pub async fn popular(http: &HttpClient, cfg: &SourceConfig, _page: u32) -> Result<Vec<Manga>> {
+pub async fn popular(http: &HttpClient, cfg: &SourceConfig, page: u32) -> Result<Vec<Manga>> {
+    if page > 1 {
+        return Ok(vec![]);
+    }
     let b = base(cfg);
     let il = internal_lang(&cfg.lang);
     let url = format!("{b}/{il}/read.html");

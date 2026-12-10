@@ -18,11 +18,17 @@ fn spec(cfg: &SourceConfig) -> Result<&DeclarativeSpec> {
         .ok_or_else(|| SourceError::Config(format!("missing declarative spec for {}", cfg.id)))
 }
 
+fn has_page_placeholder(tmpl: &str) -> bool {
+    tmpl.contains("{page}") || tmpl.contains("%d")
+}
+
 fn fill(tmpl: &str, cfg: &SourceConfig, page: u32, query: &str, id: &str, url: &str) -> String {
     let base = cfg.base_url.trim_end_matches('/');
     let enc_q: String = url::form_urlencoded::byte_serialize(query.as_bytes()).collect();
+    let page_s = page.to_string();
     tmpl.replace("{base_url}", base)
-        .replace("{page}", &page.to_string())
+        .replace("{page}", &page_s)
+        .replace("%d", &page_s)
         .replace("{query}", &enc_q)
         .replace("{id}", id)
         .replace("{url}", url)
@@ -134,6 +140,9 @@ async fn sitemap_mangas(http: &HttpClient, cfg: &SourceConfig) -> Vec<Manga> {
 
 pub async fn popular(http: &HttpClient, cfg: &SourceConfig, page: u32) -> Result<Vec<Manga>> {
     let s = spec(cfg)?;
+    if page > 1 && !has_page_placeholder(&s.popular_url) {
+        return Ok(vec![]);
+    }
     let url = fill(&s.popular_url, cfg, page, "", "", "");
     match s.mode {
         DeclarativeMode::Json => {
@@ -170,6 +179,24 @@ pub async fn popular(http: &HttpClient, cfg: &SourceConfig, page: u32) -> Result
                     res = Ok(sm);
                 }
             }
+            if let Ok(ref mut list) = res {
+                if !list.is_empty() && list[0].cover_url.is_none() {
+                    let mut hydrated = 0usize;
+                    for m in list.iter_mut() {
+                        if hydrated >= 3 {
+                            break;
+                        }
+                        if m.cover_url.is_none() {
+                            if let Ok(d) = details(http, cfg, &m.url).await {
+                                if let Some(c) = d.cover_url.filter(|u| !is_junk_cover_image(u)) {
+                                    m.cover_url = Some(c);
+                                }
+                            }
+                            hydrated += 1;
+                        }
+                    }
+                }
+            }
             res
         }
         DeclarativeMode::NextRsc => {
@@ -192,6 +219,9 @@ pub async fn search(
     _filters: &SearchFilters,
 ) -> Result<Vec<Manga>> {
     let s = spec(cfg)?;
+    if page > 1 && !has_page_placeholder(&s.search_url) {
+        return Ok(vec![]);
+    }
     let url = fill(&s.search_url, cfg, page, query, "", "");
     match s.mode {
         DeclarativeMode::Json => {
@@ -256,12 +286,19 @@ fn parse_html_manga_list(
         }
         let cover_url = select_in(el, cover_sel)
             .into_iter()
-            .next()
-            .and_then(|img| extract_image_attr(img, &cfg.image_attrs, &cfg.base_url))
+            .find_map(|img| {
+                extract_image_attr(img, &cfg.image_attrs, &cfg.base_url)
+                    .filter(|u| !is_junk_cover_image(u))
+            })
             .or_else(|| {
-                select_in(el, "img")
-                    .into_iter()
-                    .find_map(|img| extract_image_attr(img, &cfg.image_attrs, &cfg.base_url))
+                select_in(el, "img").into_iter().find_map(|img| {
+                    extract_image_attr(img, &cfg.image_attrs, &cfg.base_url)
+                        .filter(|u| !is_junk_cover_image(u))
+                })
+            })
+            .or_else(|| {
+                extract_image_attr(el, &cfg.image_attrs, &cfg.base_url)
+                    .filter(|u| !is_junk_cover_image(u))
             });
         let id = url.trim_end_matches('/').rsplit('/').next().unwrap_or(&url).to_string();
         out.push(Manga {
@@ -546,6 +583,20 @@ pub async fn chapters(http: &HttpClient, cfg: &SourceConfig, url: &str) -> Resul
         }
     }
     if out.is_empty() {
+        // Gallery / doujinshi / oneshot fallback: if the detail page itself already
+        // contains >= 3 non-junk content images, expose it as a single readable chapter.
+        let imgs = collect_page_images(&doc, &html, &cfg.base_url, &cfg.image_attrs);
+        if imgs.len() >= 3 {
+            out.push(Chapter {
+                id: target.clone(),
+                number: Some(1.0),
+                name: "Chapter 1".to_string(),
+                url: target.clone(),
+                date_upload: None,
+            });
+        }
+    }
+    if out.is_empty() {
         return Err(SourceError::ParseMismatch(format!(
             "Tier2 HTML chapters empty at {target}"
         )));
@@ -632,7 +683,10 @@ pub async fn pages(http: &HttpClient, cfg: &SourceConfig, url: &str) -> Result<V
         .unwrap_or("main img, div.reader img");
     let mut out: Vec<Page> = select(&doc, img_sel)
         .into_iter()
-        .filter_map(|img| extract_image_attr(img, &cfg.image_attrs, &cfg.base_url))
+        .filter_map(|img| {
+            extract_image_attr(img, &cfg.image_attrs, &cfg.base_url)
+                .filter(|u| !is_junk_cover_image(u))
+        })
         .enumerate()
         .map(|(idx, image_url)| Page {
             index: idx,

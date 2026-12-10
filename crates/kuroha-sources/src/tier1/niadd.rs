@@ -59,7 +59,10 @@ fn parse_list(html: &str, cfg: &SourceConfig) -> Vec<Manga> {
     out
 }
 
-pub async fn popular(http: &HttpClient, cfg: &SourceConfig, _page: u32) -> Result<Vec<Manga>> {
+pub async fn popular(http: &HttpClient, cfg: &SourceConfig, page: u32) -> Result<Vec<Manga>> {
+    if page > 1 {
+        return Ok(vec![]);
+    }
     let url = format!("{}/list/Hot-Manga.html", base(cfg));
     let html = http.get_text(&url, &cfg.headers, Some(&base(cfg))).await?;
     let out = parse_list(&html, cfg);

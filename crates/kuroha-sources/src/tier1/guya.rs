@@ -7,7 +7,10 @@ fn base(cfg: &SourceConfig) -> &str {
     cfg.base_url.trim_end_matches('/')
 }
 
-pub async fn popular(http: &HttpClient, cfg: &SourceConfig, _page: u32) -> Result<Vec<Manga>> {
+pub async fn popular(http: &HttpClient, cfg: &SourceConfig, page: u32) -> Result<Vec<Manga>> {
+    if page > 1 {
+        return Ok(vec![]);
+    }
     let url = format!("{}/api/get_all_series/", base(cfg));
     let json: Value = http
         .get_json(&url, &cfg.headers, Some(&cfg.base_url))

@@ -194,7 +194,7 @@ fn profile(engine: CmsEngine) -> CmsProfile {
         },
         // MangaReader family (mangakakalot / mangahub / mangapanda / mangahere clones)
         CmsEngine::MangaHub | CmsEngine::MangaCatalog => CmsProfile {
-            popular_path: "/popular?page={page}",
+            popular_path: "/popular/page/{page}",
             search_path: "/search?q={query}",
             item_sel: "div.media-manga, div.list-item, div.manga-item",
             link_sel: "h4.media-heading a, div.media-left a, a",

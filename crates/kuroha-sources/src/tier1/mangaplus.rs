@@ -214,7 +214,10 @@ fn uuid_like() -> String {
     )
 }
 
-pub async fn popular(http: &HttpClient, cfg: &SourceConfig, _page: u32) -> Result<Vec<Manga>> {
+pub async fn popular(http: &HttpClient, cfg: &SourceConfig, page: u32) -> Result<Vec<Manga>> {
+    if page > 1 {
+        return Ok(vec![]);
+    }
     let l = lang_name(&cfg.lang);
     let url = format!("{API}/title_list/rankingV2?lang={l}&type=hottest&clang={l}");
     let body = fetch_proto(http, &url, cfg).await?;

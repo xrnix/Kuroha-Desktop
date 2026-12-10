@@ -17,7 +17,10 @@ fn resolve_img(b: &str, path: &str) -> String {
     }
 }
 
-pub async fn popular(http: &HttpClient, cfg: &SourceConfig, _page: u32) -> Result<Vec<Manga>> {
+pub async fn popular(http: &HttpClient, cfg: &SourceConfig, page: u32) -> Result<Vec<Manga>> {
+    if page > 1 {
+        return Ok(vec![]);
+    }
     let b = base(cfg);
     let url = format!("{b}/api/series?limit=1000");
     let json: Value = http.get_json(&url, &cfg.headers, Some(b)).await?;
@@ -33,6 +36,7 @@ pub async fn popular(http: &HttpClient, cfg: &SourceConfig, _page: u32) -> Resul
             let cover_url = m
                 .get("coverImage")
                 .or_else(|| m.get("cover"))
+                .or_else(|| m.get("image"))
                 .and_then(|v| v.as_str())
                 .map(|p| resolve_img(b, p));
             let url = format!("{b}/seri/{slug}");
@@ -89,6 +93,7 @@ pub async fn details(http: &HttpClient, cfg: &SourceConfig, url: &str) -> Result
     let cover_url = d
         .get("coverImage")
         .or_else(|| d.get("cover"))
+        .or_else(|| d.get("image"))
         .and_then(|v| v.as_str())
         .map(|p| resolve_img(b, p));
     let description = d

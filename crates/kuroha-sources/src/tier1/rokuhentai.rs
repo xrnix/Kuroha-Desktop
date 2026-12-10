@@ -61,7 +61,10 @@ fn parse_cards(html: &str, cfg: &SourceConfig) -> Vec<Manga> {
     out
 }
 
-pub async fn popular(http: &HttpClient, cfg: &SourceConfig, _page: u32) -> Result<Vec<Manga>> {
+pub async fn popular(http: &HttpClient, cfg: &SourceConfig, page: u32) -> Result<Vec<Manga>> {
+    if page > 1 {
+        return Ok(vec![]);
+    }
     let b = base(cfg);
     let html = http.get_text(b, &cfg.headers, Some(b)).await?;
     let items = parse_cards(&html, cfg);

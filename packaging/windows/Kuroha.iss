@@ -1,6 +1,6 @@
 ; Inno Setup script for Kuroha Desktop (kuroha.xrnix.app)
 #ifndef AppVersion
-  #define AppVersion "0.8.1"
+  #define AppVersion "0.8.2"
 #endif
 #ifndef StageDir
   #define StageDir "..\..\dist\windows-stage"
