@@ -693,7 +693,11 @@ impl Render for BrowseView {
                 "grid",
                 row_count,
                 cx.processor(move |this, range: Range<usize>, window, cx| {
-                    if range.end + 2 >= row_count {
+                    if !this.busy
+                        && !this.errored
+                        && !(this.loaded_page > 0 && !this.has_more)
+                        && range.end + 2 >= row_count
+                    {
                         cx.defer_in(window, |this, _, cx| this.fetch_next_page(cx));
                     }
                     range

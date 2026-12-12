@@ -470,42 +470,58 @@ pub async fn chapters(
                     let slug = container.value().attr("data-comic-slug").map(str::trim).filter(|s| !s.is_empty())?.to_string();
                     let api_tpl = container.value().attr("data-api-url").map(str::trim).filter(|s| !s.is_empty())?.to_string();
                     let ch_tpl = container.value().attr("data-chapter-url-template").unwrap_or("").to_string();
-                    let abs_api = resolve_url(&cfg.base_url, &api_tpl.replace("__SLUG__", &slug))?;
+                    let raw_api = resolve_url(&cfg.base_url, &api_tpl.replace("__SLUG__", &slug))?;
+                    let abs_api = if raw_api.contains("limit=") {
+                        raw_api
+                    } else if raw_api.contains('?') {
+                        format!("{raw_api}&limit=-1")
+                    } else {
+                        format!("{raw_api}?limit=-1")
+                    };
                     Some((slug, ch_tpl, abs_api))
                 })
         };
         if let Some((slug, ch_tpl, abs_api)) = api_info {
-            if let Ok(val) = http.get_json::<serde_json::Value>(&abs_api, &cfg.headers, Some(&cfg.base_url)).await {
-                if let Some(arr) = val.pointer("/data/chapters").and_then(|v| v.as_array()) {
-                    let base = cfg.base_url.trim_end_matches('/');
-                    let mut api_out = Vec::with_capacity(arr.len());
-                    for o in arr {
-                        let Some(ch_slug) = o.get("chapter_slug").and_then(|v| v.as_str()).map(str::trim).filter(|s| !s.is_empty()) else {
-                            continue;
-                        };
-                        let ch_url = if !ch_tpl.is_empty() {
-                            let rel = ch_tpl
-                                .replace("__SLUG__", &slug)
-                                .replace("__MANGA__", &slug)
-                                .replace("__CHAPTER__", ch_slug);
-                            resolve_url(base, &rel).unwrap_or_else(|| format!("{base}/manga/{slug}/{ch_slug}"))
-                        } else {
-                            format!("{base}/manga/{slug}/{ch_slug}")
-                        };
-                        let name = o.get("chapter_name").and_then(|v| v.as_str()).map(str::trim).filter(|s| !s.is_empty()).unwrap_or(ch_slug).to_string();
-                        let number = o.get("chapter_num").and_then(|v| v.as_f64()).map(|n| n as f32).or_else(|| extract_chapter_number(&name));
-                        api_out.push(Chapter {
-                            id: ch_url.clone(),
-                            number,
-                            name,
-                            url: ch_url,
-                            date_upload: None,
-                        });
-                    }
-                    if !api_out.is_empty() {
-                        return Ok(api_out);
+            match http.get_json::<serde_json::Value>(&abs_api, &cfg.headers, Some(&cfg.base_url)).await {
+                Ok(val) => {
+                    if let Some(arr) = val.pointer("/data/chapters").and_then(|v| v.as_array()) {
+                        let base = cfg.base_url.trim_end_matches('/');
+                        let mut api_out = Vec::with_capacity(arr.len());
+                        for o in arr {
+                            let Some(ch_slug) = o.get("chapter_slug").and_then(|v| v.as_str()).map(str::trim).filter(|s| !s.is_empty()) else {
+                                continue;
+                            };
+                            let ch_url = if !ch_tpl.is_empty() {
+                                let rel = ch_tpl
+                                    .replace("__SLUG__", &slug)
+                                    .replace("__MANGA__", &slug)
+                                    .replace("__CHAPTER__", ch_slug);
+                                resolve_url(base, &rel).unwrap_or_else(|| format!("{base}/manga/{slug}/{ch_slug}"))
+                            } else {
+                                format!("{base}/manga/{slug}/{ch_slug}")
+                            };
+                            let name = o.get("chapter_name").and_then(|v| v.as_str()).map(str::trim).filter(|s| !s.is_empty()).unwrap_or(ch_slug).to_string();
+                            let number = o.get("chapter_num").and_then(|v| v.as_f64()).map(|n| n as f32).or_else(|| extract_chapter_number(&name));
+                            let date_upload = o.get("updated_at").and_then(|v| v.as_str()).map(str::to_string);
+                            api_out.push(Chapter {
+                                id: ch_url.clone(),
+                                number,
+                                name,
+                                url: ch_url,
+                                date_upload,
+                            });
+                        }
+                        if !api_out.is_empty() {
+                            return Ok(api_out);
+                        }
                     }
                 }
+                Err(err @ SourceError::HttpStatus { status, cloudflare, .. })
+                    if cloudflare || status == 403 || status == 503 =>
+                {
+                    return Err(err);
+                }
+                Err(_) => {}
             }
         }
     }

@@ -172,7 +172,7 @@ pub fn drag_strip() -> Div {
 
 fn outer_frame(inner: Div, tiling: Tiling) -> AnyElement {
     let margin = px(SHADOW_PAD);
-    let shadow = BoxShadow::new(px(0.0), px(0.0), Hsla { h: 0.0, s: 0.0, l: 0.0, a: 0.4 }).blur_radius(margin * 0.5);
+    let shadow = BoxShadow::new(px(0.0), px(0.0), gpui::hsla(0.0, 0.0, 0.0, 0.4)).blur_radius(margin * 0.5);
 
     div()
         .id("frame")

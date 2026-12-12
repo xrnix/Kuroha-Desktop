@@ -184,6 +184,9 @@ pub enum CmsEngine {
     Mangatown,
     Tapas,
     Comix,
+    MangaSwat,
+    Komga,
+    Kavita,
 }
 
 /// Optional CSS selector / path overrides for Tier 1 CMS engines.

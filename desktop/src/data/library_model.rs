@@ -526,6 +526,8 @@ pub struct AppPrefs {
     pub reader_warm_tint: bool,
     #[serde(default)]
     pub webtoon_zoom_out: u8,
+    #[serde(default = "default_scroll_speed")]
+    pub webtoon_scroll_speed: u8,
     // Cross-platform Google Drive Sync (compatible with Kuroha Android schema v3)
     #[serde(default)]
     pub gdrive_client_id: String,
@@ -553,6 +555,10 @@ pub struct AppPrefs {
 
 fn default_true() -> bool {
     true
+}
+
+fn default_scroll_speed() -> u8 {
+    100
 }
 
 #[derive(Clone, Copy, PartialEq)]

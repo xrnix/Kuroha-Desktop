@@ -600,6 +600,15 @@ pub async fn chapters(http: &HttpClient, cfg: &SourceConfig, url: &str) -> Resul
                     date_upload: None,
                 });
             }
+            if out.is_empty() && collect_page_images(&doc, html, &cfg.base_url, &cfg.image_attrs).len() >= 2 {
+                out.push(Chapter {
+                    id: url.to_string(),
+                    number: Some(1.0),
+                    name: "Chapter 1".to_string(),
+                    url: url.to_string(),
+                    date_upload: None,
+                });
+            }
         }
     }
     Ok(out)

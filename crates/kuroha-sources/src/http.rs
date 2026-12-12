@@ -80,6 +80,27 @@ impl HostGate {
     }
 }
 
+pub type BoxFuture<'a, T> =
+    std::pin::Pin<Box<dyn std::future::Future<Output = T> + Send + 'a>>;
+
+/// Optional browser-backed HTTP fetcher (e.g. offscreen WebView) used when
+/// Cloudflare binds `cf_clearance` to the WebView's TLS fingerprint.
+pub trait BrowserFetcher: Send + Sync {
+    fn fetch_text<'a>(
+        &'a self,
+        url: &'a str,
+        headers: &'a HashMap<String, String>,
+        referer: Option<&'a str>,
+    ) -> BoxFuture<'a, Result<String>>;
+
+    fn fetch_bytes<'a>(
+        &'a self,
+        url: &'a str,
+        headers: &'a HashMap<String, String>,
+        referer: Option<&'a str>,
+    ) -> BoxFuture<'a, Result<Vec<u8>>>;
+}
+
 #[derive(Clone)]
 pub struct HttpClient {
     client: Client,
@@ -96,6 +117,10 @@ pub struct HttpClient {
     text_cache: Arc<RwLock<HashMap<String, (std::time::Instant, String)>>>,
     /// Per-URL in-flight lock so concurrent `details` + `chapters` deduplicate into 1 network request.
     url_locks: Arc<Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>>,
+    /// Optional WebView-backed fetcher for TLS-bound Cloudflare clearances.
+    browser_fetcher: Arc<OnceLock<Arc<dyn BrowserFetcher>>>,
+    /// Hosts routed through `browser_fetcher` after `wreq` replay returned 403/503.
+    browser_only_hosts: Arc<RwLock<HashSet<String>>>,
 }
 
 impl HttpClient {
@@ -119,6 +144,8 @@ impl HttpClient {
             cf_locks: Arc::new(Mutex::new(HashMap::new())),
             text_cache: Arc::new(RwLock::new(HashMap::new())),
             url_locks: Arc::new(Mutex::new(HashMap::new())),
+            browser_fetcher: Arc::new(OnceLock::new()),
+            browser_only_hosts: Arc::new(RwLock::new(HashSet::new())),
         })
     }
 
@@ -278,15 +305,77 @@ impl HttpClient {
         false
     }
 
-    /// Inject external CF clearance cookies & User-Agent for a host (e.g. from WebView, kuroha-wry, or FlareSolverr).
-    pub fn set_domain_clearance(&self, url_or_host: &str, cookie_header: String, user_agent: String) {
-        let host = url::Url::parse(url_or_host)
+    /// Register a browser-backed HTTP fetcher (e.g. offscreen WebView) for hosts whose
+    /// `cf_clearance` is bound to the WebView TLS fingerprint.
+    pub fn set_browser_fetcher(&self, fetcher: Arc<dyn BrowserFetcher>) {
+        let _ = self.browser_fetcher.set(fetcher);
+    }
+
+    fn normalize_host(url_or_host: &str) -> String {
+        Url::parse(url_or_host)
             .ok()
             .and_then(|u| u.host_str().map(|s| s.to_ascii_lowercase()))
-            .unwrap_or_else(|| url_or_host.trim_start_matches('.').to_ascii_lowercase());
-        if let Ok(mut guard) = self.clearance.write() {
-            guard.insert(host, (cookie_header, user_agent));
+            .unwrap_or_else(|| url_or_host.trim_start_matches('.').to_ascii_lowercase())
+    }
+
+    fn host_matches_domain(candidate: &str, domain: &str) -> bool {
+        if candidate == domain {
+            return true;
         }
+        let c_root = candidate.strip_prefix("www.").unwrap_or(candidate);
+        let d_root = domain.strip_prefix("www.").unwrap_or(domain);
+        c_root == d_root || candidate.ends_with(&format!(".{d_root}"))
+    }
+
+    fn evict_host_cache(&self, host: &str) {
+        if let Ok(mut cache) = self.text_cache.write() {
+            cache.retain(|cached_url, _| {
+                Url::parse(cached_url)
+                    .ok()
+                    .and_then(|u| u.host_str().map(|s| s.to_ascii_lowercase()))
+                    .is_none_or(|h| !Self::host_matches_domain(&h, host))
+            });
+        }
+        if let Ok(mut att) = self.cf_attempted.write() {
+            att.retain(|h| !Self::host_matches_domain(h, host));
+        }
+    }
+
+    /// Route future requests for `url_or_host` through the registered `BrowserFetcher`.
+    pub fn mark_browser_only(&self, url_or_host: &str) {
+        let host = Self::normalize_host(url_or_host);
+        if host.is_empty() {
+            return;
+        }
+        if let Ok(mut guard) = self.browser_only_hosts.write() {
+            guard.insert(host.clone());
+        }
+        self.evict_host_cache(&host);
+    }
+
+    fn is_browser_only(&self, url: &str) -> bool {
+        let Some(host) = Url::parse(url)
+            .ok()
+            .and_then(|u| u.host_str().map(|s| s.to_ascii_lowercase()))
+        else {
+            return false;
+        };
+        let Ok(guard) = self.browser_only_hosts.read() else {
+            return false;
+        };
+        guard.iter().any(|d| Self::host_matches_domain(&host, d))
+    }
+
+    /// Inject external CF clearance cookies & User-Agent for a host (e.g. from WebView, kuroha-wry, or FlareSolverr).
+    pub fn set_domain_clearance(&self, url_or_host: &str, cookie_header: String, user_agent: String) {
+        let host = Self::normalize_host(url_or_host);
+        if host.is_empty() {
+            return;
+        }
+        if let Ok(mut guard) = self.clearance.write() {
+            guard.insert(host.clone(), (cookie_header, user_agent));
+        }
+        self.evict_host_cache(&host);
     }
 
     fn build_headers(
@@ -307,6 +396,14 @@ impl HttpClient {
             && let Ok(hv) = HeaderValue::from_str(r)
         {
             map.insert(REFERER, hv);
+        }
+        for (k, v) in base_headers {
+            if let (Ok(hn), Ok(hv)) = (
+                HeaderName::from_bytes(k.to_ascii_lowercase().as_bytes()),
+                HeaderValue::from_str(v),
+            ) {
+                map.insert(hn, hv);
+            }
         }
         if let Some(host) = url::Url::parse(url)
             .ok()
@@ -332,14 +429,6 @@ impl HttpClient {
                         );
                     }
                 }
-            }
-        }
-        for (k, v) in base_headers {
-            if let (Ok(hn), Ok(hv)) = (
-                HeaderName::from_bytes(k.to_ascii_lowercase().as_bytes()),
-                HeaderValue::from_str(v),
-            ) {
-                map.insert(hn, hv);
             }
         }
         map
@@ -378,12 +467,29 @@ impl HttpClient {
             return Ok(body.clone());
         }
 
-        let resp = self.send_get(url, headers, referer).await?;
-        let text = resp.text().await.map_err(|e| SourceError::Network {
-            url: url.to_string(),
-            message: e.to_string(),
-            is_dns: false,
-        })?;
+        let text = if self.is_browser_only(url)
+            && let Some(fetcher) = self.browser_fetcher.get()
+        {
+            fetcher.fetch_text(url, headers, referer).await?
+        } else {
+            match self.send_get(url, headers, referer).await {
+                Ok(resp) => resp.text().await.map_err(|e| SourceError::Network {
+                    url: url.to_string(),
+                    message: e.to_string(),
+                    is_dns: false,
+                })?,
+                Err(SourceError::HttpStatus { status, cloudflare, .. })
+                    if (cloudflare || status == 403 || status == 503)
+                        && self.has_clearance(url)
+                        && self.browser_fetcher.get().is_some() =>
+                {
+                    let fetcher = self.browser_fetcher.get().unwrap();
+                    self.mark_browser_only(url);
+                    fetcher.fetch_text(url, headers, referer).await?
+                }
+                Err(err) => return Err(err),
+            }
+        };
 
         if let Ok(mut guard) = self.text_cache.write() {
             if guard.len() >= 128 {
@@ -405,15 +511,32 @@ impl HttpClient {
         headers: &HashMap<String, String>,
         referer: Option<&str>,
     ) -> Result<Vec<u8>> {
-        let resp = self.send_get(url, headers, referer).await?;
-        resp.bytes()
-            .await
-            .map(|b| b.to_vec())
-            .map_err(|e| SourceError::Network {
-                url: url.to_string(),
-                message: e.to_string(),
-                is_dns: false,
-            })
+        if self.is_browser_only(url)
+            && let Some(fetcher) = self.browser_fetcher.get()
+        {
+            return fetcher.fetch_bytes(url, headers, referer).await;
+        }
+        match self.send_get(url, headers, referer).await {
+            Ok(resp) => resp
+                .bytes()
+                .await
+                .map(|b| b.to_vec())
+                .map_err(|e| SourceError::Network {
+                    url: url.to_string(),
+                    message: e.to_string(),
+                    is_dns: false,
+                }),
+            Err(SourceError::HttpStatus { status, cloudflare, .. })
+                if (cloudflare || status == 403 || status == 503)
+                    && self.has_clearance(url)
+                    && self.browser_fetcher.get().is_some() =>
+            {
+                let fetcher = self.browser_fetcher.get().unwrap();
+                self.mark_browser_only(url);
+                fetcher.fetch_bytes(url, headers, referer).await
+            }
+            Err(err) => Err(err),
+        }
     }
 
     pub async fn get_bytes_and_header(

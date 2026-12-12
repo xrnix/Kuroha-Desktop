@@ -153,29 +153,46 @@ pub async fn chapters(http: &HttpClient, cfg: &SourceConfig, url: &str) -> Resul
         .rsplit('/')
         .next()
         .unwrap_or("");
-    let api_url = format!("{b}/api/comics/{slug}/chapters?per_page=100&order=desc&page=1");
-    if let Ok(json) = http.get_json::<Value>(&api_url, &cfg.headers, Some(url)).await {
-        if let Some(arr) = json.pointer("/data/chapters").and_then(|v| v.as_array()) {
-            let out: Vec<Chapter> = arr
-                .iter()
-                .filter_map(|c| {
-                    let name = c.get("chapter_name")?.as_str()?.to_string();
-                    let ch_slug = c.get("chapter_slug")?.as_str()?;
+    let mut api_out = Vec::new();
+    for page in 1u32..=50 {
+        let api_url = format!("{b}/api/comics/{slug}/chapters?per_page=100&order=desc&page={page}");
+        match http.get_json::<Value>(&api_url, &cfg.headers, Some(url)).await {
+            Ok(json) => {
+                let Some(arr) = json.pointer("/data/chapters").and_then(|v| v.as_array()) else {
+                    break;
+                };
+                let count = arr.len();
+                for c in arr {
+                    let Some(name) = c.get("chapter_name").and_then(|v| v.as_str()) else {
+                        continue;
+                    };
+                    let Some(ch_slug) = c.get("chapter_slug").and_then(|v| v.as_str()) else {
+                        continue;
+                    };
                     let num = c.get("chapter_num").and_then(|v| v.as_f64()).map(|n| n as f32);
                     let ch_url = format!("{b}/manga/{slug}/{ch_slug}");
-                    Some(Chapter {
+                    api_out.push(Chapter {
                         id: ch_url.clone(),
-                        name,
+                        name: name.to_string(),
                         number: num,
                         url: ch_url,
-                        date_upload: None,
-                    })
-                })
-                .collect();
-            if !out.is_empty() {
-                return Ok(out);
+                        date_upload: c.get("updated_at").and_then(|v| v.as_str()).map(str::to_string),
+                    });
+                }
+                if count < 100 {
+                    break;
+                }
             }
+            Err(err @ SourceError::HttpStatus { status, cloudflare, .. })
+                if cloudflare || status == 403 || status == 503 =>
+            {
+                return Err(err);
+            }
+            Err(_) => break,
         }
+    }
+    if !api_out.is_empty() {
+        return Ok(api_out);
     }
     // Fallback HTML chapters
     let html = http.get_text(url, &cfg.headers, Some(b)).await?;

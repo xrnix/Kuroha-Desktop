@@ -1451,7 +1451,7 @@ impl SeriesDrawer {
 
         let no_cats = self.store.read(cx).shelves().is_empty();
         let scroll = self.cat_popover.scroll.clone();
-        let thumb_color: Hsla = crate::rgb(CLR_FAINT).into();
+        let thumb_color = crate::hsla(CLR_FAINT, 0.6);
         let scrollbar = canvas(
             |_, _, _| (),
             move |_, _, window, _| {
@@ -1467,7 +1467,7 @@ impl SeriesDrawer {
                     + (track - len) * (-scroll.offset().y / max_y).clamp(0.0, 1.0);
                 let mut quad = fill(
                     Bounds::new(point(bounds.right() - u(4.0), top), size(u(3.0), len)),
-                    thumb_color.opacity(0.6),
+                    thumb_color,
                 );
                 quad.corner_radii = Corners::all(u(1.5));
                 window.paint_quad(quad);

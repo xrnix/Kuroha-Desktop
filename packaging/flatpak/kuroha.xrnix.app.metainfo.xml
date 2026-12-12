@@ -20,6 +20,11 @@
   <url type="bugtracker">https://github.com/xrnix/Kuroha-desktop/issues</url>
   <content_rating type="oars-1.1" />
   <releases>
+    <release version="0.8.3" date="2026-12-13">
+      <description>
+        <p>Lower-memory GPUI Blade backend, CPU spike fixes on source browse, on-demand JRE provisioning, single-flight image caching, native trackers, local metadata parsing, Google Drive sync parity, and parser engine updates.</p>
+      </description>
+    </release>
     <release version="0.8.2" date="2026-12-10">
       <description>
         <p>Parser engine improvements (including Comix support, Tier 1/2/3 hardening, and HTTP/HTML fixes).</p>

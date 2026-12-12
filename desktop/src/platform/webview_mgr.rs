@@ -8,11 +8,12 @@ use gpui::{App, AppContext, Context, IntoElement, Render, Styled, Window, div, p
 use gpui::{Bounds, WindowBounds, WindowHandle, WindowOptions};
 use serde_json::{Value, json};
 use std::collections::HashMap;
-use std::sync::{Arc, OnceLock};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 const VIEW_LIMIT: usize = 6;
-const IDLE_TTL_SECS: u64 = 45;
+const IDLE_TTL_SECS: u64 = 15;
 
 const SHIM_BOOTSTRAP_JS: &str = r#"(() => {
   try { if (window !== window.top && window.top.location.origin !== location.origin) return; } catch (_) { return; }
@@ -145,7 +146,192 @@ impl Render for OffscreenWebManager {
     }
 }
 
+const RUST_FETCH_VIEW_ID: i64 = -999;
+
+struct QueuedRustFetch {
+    req_id: u64,
+    url: String,
+    origin: String,
+    headers: HashMap<String, String>,
+}
+
+static NEXT_RUST_FETCH_ID: AtomicU64 = AtomicU64::new(1);
+static PENDING_RUST_FETCHES: OnceLock<Mutex<HashMap<u64, tokio::sync::oneshot::Sender<Result<(u16, Vec<u8>), String>>>>> =
+    OnceLock::new();
+static QUEUED_ORIGIN_FETCHES: OnceLock<Mutex<Vec<QueuedRustFetch>>> = OnceLock::new();
+static LOADING_ORIGIN: OnceLock<Mutex<Option<String>>> = OnceLock::new();
+
+fn pending_rust_fetches() -> &'static Mutex<HashMap<u64, tokio::sync::oneshot::Sender<Result<(u16, Vec<u8>), String>>>> {
+    PENDING_RUST_FETCHES.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn queued_origin_fetches() -> &'static Mutex<Vec<QueuedRustFetch>> {
+    QUEUED_ORIGIN_FETCHES.get_or_init(|| Mutex::new(Vec::new()))
+}
+
+fn loading_origin() -> &'static Mutex<Option<String>> {
+    LOADING_ORIGIN.get_or_init(|| Mutex::new(None))
+}
+
+fn url_origin(raw: &str) -> String {
+    let Some(scheme_end) = raw.find("://") else {
+        return String::new();
+    };
+    let rest = &raw[scheme_end + 3..];
+    let host_end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
+    format!("{}://{}", &raw[..scheme_end], &rest[..host_end])
+}
+
+fn decode_b64(input: &str) -> Vec<u8> {
+    let mut out = Vec::with_capacity((input.len() * 3) / 4);
+    let mut buf: u32 = 0;
+    let mut bits: u8 = 0;
+    for b in input.bytes() {
+        let val = match b {
+            b'A'..=b'Z' => b - b'A',
+            b'a'..=b'z' => b - b'a' + 26,
+            b'0'..=b'9' => b - b'0' + 52,
+            b'+' => 62,
+            b'/' => 63,
+            b'=' | b'\n' | b'\r' | b' ' | b'\t' => continue,
+            _ => continue,
+        };
+        buf = (buf << 6) | (val as u32);
+        bits += 6;
+        if bits >= 8 {
+            bits -= 8;
+            out.push(((buf >> bits) & 0xff) as u8);
+        }
+    }
+    out
+}
+
+fn execute_rust_fetch(wv: &wry::WebView, req_id: u64, url: &str, headers: &HashMap<String, String>) {
+    let mut safe_headers = serde_json::Map::new();
+    for (k, v) in headers {
+        let lower = k.to_ascii_lowercase();
+        if matches!(
+            lower.as_str(),
+            "user-agent" | "cookie" | "referer" | "host" | "origin" | "content-length" | "accept-encoding"
+        ) {
+            continue;
+        }
+        safe_headers.insert(k.clone(), Value::String(v.clone()));
+    }
+    let url_json = serde_json::to_string(url).unwrap_or_else(|_| "\"\"".into());
+    let hdr_json = serde_json::to_string(&Value::Object(safe_headers)).unwrap_or_else(|_| "{}".into());
+    let script = format!(
+        r#"(async () => {{
+  const post = (p) => {{
+    try {{ (window.webkit ? window.webkit.messageHandlers.ipc : window.ipc).postMessage(JSON.stringify(p)); }} catch (_) {{}}
+  }};
+  try {{
+    const resp = await fetch({url_json}, {{ credentials: 'include', headers: {hdr_json} }});
+    const buf = await resp.arrayBuffer();
+    const bytes = new Uint8Array(buf);
+    let bin = '';
+    const chunk = 0x8000;
+    for (let i = 0; i < bytes.length; i += chunk) {{
+      bin += String.fromCharCode.apply(null, bytes.subarray(i, i + chunk));
+    }}
+    post({{ t: 'rustFetchDone', reqId: {req_id}, status: resp.status, b64: btoa(bin) }});
+  }} catch (e) {{
+    post({{ t: 'rustFetchDone', reqId: {req_id}, error: String(e) }});
+  }}
+}})();"#,
+    );
+    if let Err(err) = wv.evaluate_script(&script) {
+        if let Some(tx) = pending_rust_fetches().lock().unwrap_or_else(|e| e.into_inner()).remove(&req_id) {
+            let _ = tx.send(Err(format!("webview evaluate_script failed: {err}")));
+        }
+    }
+}
+
+struct RustBrowserFetcher {
+    host: Arc<JvmBridge>,
+}
+
+impl RustBrowserFetcher {
+    async fn fetch_raw(
+        &self,
+        url: &str,
+        headers: &HashMap<String, String>,
+    ) -> kuroha_sources::error::Result<(u16, Vec<u8>)> {
+        let req_id = NEXT_RUST_FETCH_ID.fetch_add(1, Ordering::Relaxed);
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        pending_rust_fetches()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(req_id, tx);
+        let ua = self
+            .host
+            .rust_engine()
+            .map(|r| r.user_agent_for_url(url))
+            .unwrap_or_default();
+        self.host.queue_webview_cmd(json!({
+            "wv": "rustFetch",
+            "reqId": req_id,
+            "url": url,
+            "headers": headers,
+            "userAgent": ua,
+        }));
+        let res = match tokio::time::timeout(Duration::from_secs(25), rx).await {
+            Ok(Ok(inner)) => inner,
+            Ok(Err(_)) => Err("offscreen webview fetch channel closed".into()),
+            Err(_) => {
+                pending_rust_fetches().lock().unwrap_or_else(|e| e.into_inner()).remove(&req_id);
+                Err("offscreen webview fetch timed out".into())
+            }
+        };
+        let (status, bytes) = res.map_err(|message| kuroha_sources::error::SourceError::Network {
+            url: url.to_string(),
+            message,
+            is_dns: false,
+        })?;
+        if (200..300).contains(&status) {
+            return Ok((status, bytes));
+        }
+        let cf = status == 403 || status == 503;
+        Err(kuroha_sources::error::SourceError::HttpStatus {
+            status,
+            url: url.to_string(),
+            cloudflare: cf,
+        })
+    }
+}
+
+impl kuroha_sources::http::BrowserFetcher for RustBrowserFetcher {
+    fn fetch_text<'a>(
+        &'a self,
+        url: &'a str,
+        headers: &'a HashMap<String, String>,
+        _referer: Option<&'a str>,
+    ) -> kuroha_sources::http::BoxFuture<'a, kuroha_sources::error::Result<String>> {
+        Box::pin(async move {
+            let (_status, bytes) = self.fetch_raw(url, headers).await?;
+            Ok(String::from_utf8_lossy(&bytes).into_owned())
+        })
+    }
+
+    fn fetch_bytes<'a>(
+        &'a self,
+        url: &'a str,
+        headers: &'a HashMap<String, String>,
+        _referer: Option<&'a str>,
+    ) -> kuroha_sources::http::BoxFuture<'a, kuroha_sources::error::Result<Vec<u8>>> {
+        Box::pin(async move {
+            let (_status, bytes) = self.fetch_raw(url, headers).await?;
+            Ok(bytes)
+        })
+    }
+}
+
 pub fn start(cx: &mut App, host: Arc<JvmBridge>) {
+    let fetcher: Arc<dyn kuroha_sources::http::BrowserFetcher> = Arc::new(RustBrowserFetcher { host: host.clone() });
+    crate::services::rust_sources::register_global_browser_fetcher(fetcher.clone());
+    if let Some(rust) = host.rust_engine() {
+        rust.set_browser_fetcher(fetcher);
+    }
     let Some(mut rx) = host.drain_webview_queue() else {
         return;
     };
@@ -166,7 +352,7 @@ pub fn start(cx: &mut App, host: Arc<JvmBridge>) {
         {
             let reaper_handle = mgr.clone();
             cx.spawn(async move |cx| loop {
-                cx.background_executor().timer(Duration::from_secs(5)).await;
+                cx.background_executor().timer(Duration::from_secs(2)).await;
                 let _ = reaper_handle.update(cx, |state, cx| state.reap_idle(cx));
             })
             .detach();
@@ -259,9 +445,10 @@ impl OffscreenWebManager {
             .copied()
             .filter(|id| self.presented != Some(*id))
             .filter(|id| {
+                let ttl = if *id == RUST_FETCH_VIEW_ID { 2 } else { IDLE_TTL_SECS };
                 self.last_active
                     .get(id)
-                    .is_none_or(|ts| ts.elapsed() > Duration::from_secs(IDLE_TTL_SECS))
+                    .is_none_or(|ts| ts.elapsed() > Duration::from_secs(ttl))
             })
             .collect();
 
@@ -414,6 +601,105 @@ impl OffscreenWebManager {
                 self.presented = Some(view_id);
                 return false;
             }
+            "rustFetch" => {
+                let req_id = cmd["reqId"].as_u64().unwrap_or(0);
+                let url = field_str("url");
+                let headers: HashMap<String, String> = cmd["headers"]
+                    .as_object()
+                    .map(|m| {
+                        m.iter()
+                            .filter_map(|(k, v)| v.as_str().map(|s| (k.clone(), s.to_string())))
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                let origin = url_origin(&url);
+                if origin.is_empty() {
+                    if let Some(tx) = pending_rust_fetches().lock().unwrap_or_else(|e| e.into_inner()).remove(&req_id) {
+                        let _ = tx.send(Err("invalid url for offscreen webview fetch".into()));
+                    }
+                    return false;
+                }
+                if !self.views.contains_key(&RUST_FETCH_VIEW_ID) {
+                    match self.spawn_view(RUST_FETCH_VIEW_ID, 411.0, 891.0, win.as_deref_mut()) {
+                        Ok(wv) => {
+                            if self.presented.is_none() {
+                                native::conceal_window(&wv);
+                            }
+                            self.views.insert(RUST_FETCH_VIEW_ID, wv);
+                        }
+                        Err(err) => {
+                            if let Some(tx) = pending_rust_fetches().lock().unwrap_or_else(|e| e.into_inner()).remove(&req_id) {
+                                let _ = tx.send(Err(format!("offscreen webview spawn failed: {err}")));
+                            }
+                            return false;
+                        }
+                    }
+                }
+                self.last_active.insert(RUST_FETCH_VIEW_ID, Instant::now());
+                let Some(wv) = self.views.get(&RUST_FETCH_VIEW_ID) else {
+                    return false;
+                };
+                let ua = field_str("userAgent");
+                if !ua.is_empty() {
+                    native::apply_webview_ua(wv, &ua);
+                }
+                let current_origin = wv.url().ok().map(|u| url_origin(&u)).unwrap_or_default();
+                if current_origin == origin {
+                    execute_rust_fetch(wv, req_id, &url, &headers);
+                } else {
+                    queued_origin_fetches()
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .push(QueuedRustFetch {
+                            req_id,
+                            url,
+                            origin: origin.clone(),
+                            headers,
+                        });
+                    let mut loading = loading_origin().lock().unwrap_or_else(|e| e.into_inner());
+                    if loading.as_deref() != Some(origin.as_str()) {
+                        *loading = Some(origin.clone());
+                        let _ = wv.load_url(&format!("{origin}/"));
+                    }
+                }
+                return false;
+            }
+            "rustFetchReady" => {
+                let loaded_origin = url_origin(&field_str("loadedUrl"));
+                let expected_origin = loading_origin().lock().unwrap_or_else(|e| e.into_inner()).take();
+                let ready: Vec<QueuedRustFetch> = {
+                    let mut q = queued_origin_fetches().lock().unwrap_or_else(|e| e.into_inner());
+                    let mut matching = Vec::new();
+                    let mut remaining = Vec::new();
+                    for item in q.drain(..) {
+                        if item.origin == loaded_origin
+                            || expected_origin.as_deref() == Some(item.origin.as_str())
+                        {
+                            matching.push(item);
+                        } else {
+                            remaining.push(item);
+                        }
+                    }
+                    *q = remaining;
+                    matching
+                };
+                if let Some(wv) = self.views.get(&RUST_FETCH_VIEW_ID) {
+                    for item in ready {
+                        execute_rust_fetch(wv, item.req_id, &item.url, &item.headers);
+                    }
+                    // If another origin is still queued, kick off its navigation now.
+                    let next_origin = queued_origin_fetches()
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .first()
+                        .map(|item| item.origin.clone());
+                    if let Some(next_orig) = next_origin {
+                        *loading_origin().lock().unwrap_or_else(|e| e.into_inner()) = Some(next_orig.clone());
+                        let _ = wv.load_url(&format!("{next_orig}/"));
+                    }
+                }
+                return false;
+            }
             _ => {}
         }
 
@@ -505,6 +791,105 @@ impl OffscreenWebManager {
                 let _ = wv.set_bounds(rect(width, height));
             }
             "stop" => native::stop(wv),
+            "rustFetch" => {
+                let req_id = cmd["reqId"].as_u64().unwrap_or(0);
+                let url = field_str("url");
+                let headers: HashMap<String, String> = cmd["headers"]
+                    .as_object()
+                    .map(|m| {
+                        m.iter()
+                            .filter_map(|(k, v)| v.as_str().map(|s| (k.clone(), s.to_string())))
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                let origin = url_origin(&url);
+                if origin.is_empty() {
+                    if let Some(tx) = pending_rust_fetches().lock().unwrap_or_else(|e| e.into_inner()).remove(&req_id) {
+                        let _ = tx.send(Err("invalid url for offscreen webview fetch".into()));
+                    }
+                    return false;
+                }
+                if !self.views.contains_key(&RUST_FETCH_VIEW_ID) {
+                    match self.spawn_view(RUST_FETCH_VIEW_ID, 411.0, 891.0, win.as_deref_mut()) {
+                        Ok(wv) => {
+                            if self.presented.is_none() {
+                                native::conceal_window(&wv);
+                            }
+                            self.views.insert(RUST_FETCH_VIEW_ID, wv);
+                        }
+                        Err(err) => {
+                            if let Some(tx) = pending_rust_fetches().lock().unwrap_or_else(|e| e.into_inner()).remove(&req_id) {
+                                let _ = tx.send(Err(format!("offscreen webview spawn failed: {err}")));
+                            }
+                            return false;
+                        }
+                    }
+                }
+                self.last_active.insert(RUST_FETCH_VIEW_ID, Instant::now());
+                let Some(wv) = self.views.get(&RUST_FETCH_VIEW_ID) else {
+                    return false;
+                };
+                let ua = field_str("userAgent");
+                if !ua.is_empty() {
+                    native::apply_webview_ua(wv, &ua);
+                }
+                let current_origin = wv.url().ok().map(|u| url_origin(&u)).unwrap_or_default();
+                if current_origin == origin {
+                    execute_rust_fetch(wv, req_id, &url, &headers);
+                } else {
+                    queued_origin_fetches()
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .push(QueuedRustFetch {
+                            req_id,
+                            url,
+                            origin: origin.clone(),
+                            headers,
+                        });
+                    let mut loading = loading_origin().lock().unwrap_or_else(|e| e.into_inner());
+                    if loading.as_deref() != Some(origin.as_str()) {
+                        *loading = Some(origin.clone());
+                        let _ = wv.load_url(&format!("{origin}/"));
+                    }
+                }
+                return false;
+            }
+            "rustFetchReady" => {
+                let loaded_origin = url_origin(&field_str("loadedUrl"));
+                let expected_origin = loading_origin().lock().unwrap_or_else(|e| e.into_inner()).take();
+                let ready: Vec<QueuedRustFetch> = {
+                    let mut q = queued_origin_fetches().lock().unwrap_or_else(|e| e.into_inner());
+                    let mut matching = Vec::new();
+                    let mut remaining = Vec::new();
+                    for item in q.drain(..) {
+                        if item.origin == loaded_origin
+                            || expected_origin.as_deref() == Some(item.origin.as_str())
+                        {
+                            matching.push(item);
+                        } else {
+                            remaining.push(item);
+                        }
+                    }
+                    *q = remaining;
+                    matching
+                };
+                if let Some(wv) = self.views.get(&RUST_FETCH_VIEW_ID) {
+                    for item in ready {
+                        execute_rust_fetch(wv, item.req_id, &item.url, &item.headers);
+                    }
+                    // If another origin is still queued, kick off its navigation now.
+                    let next_origin = queued_origin_fetches()
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .first()
+                        .map(|item| item.origin.clone());
+                    if let Some(next_orig) = next_origin {
+                        *loading_origin().lock().unwrap_or_else(|e| e.into_inner()) = Some(next_orig.clone());
+                        let _ = wv.load_url(&format!("{next_orig}/"));
+                    }
+                }
+                return false;
+            }
             _ => {}
         }
 
@@ -522,14 +907,33 @@ impl OffscreenWebManager {
         let nav_bridge = self.host.clone();
 
         let wv = with_builder(|builder| {
-            let configured = builder
-                .with_bounds(rect(width, height))
-                .with_initialization_script_for_main_only(SHIM_BOOTSTRAP_JS, false)
+            let mut configured = builder.with_bounds(rect(width, height));
+            if view != RUST_FETCH_VIEW_ID {
+                configured = configured.with_initialization_script_for_main_only(SHIM_BOOTSTRAP_JS, false);
+            }
+            let configured = configured
                 .with_ipc_handler(move |req| {
                     let Ok(mut msg) = serde_json::from_str::<Value>(req.body()) else {
                         return;
                     };
                     let kind = msg["t"].as_str().unwrap_or_default().to_string();
+                    if kind == "rustFetchDone" {
+                        let req_id = msg["reqId"].as_u64().unwrap_or(0);
+                        if let Some(tx) = pending_rust_fetches()
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .remove(&req_id)
+                        {
+                            if let Some(err) = msg["error"].as_str() {
+                                let _ = tx.send(Err(err.to_string()));
+                            } else {
+                                let status = msg["status"].as_u64().unwrap_or(200) as u16;
+                                let bytes = decode_b64(msg["b64"].as_str().unwrap_or_default());
+                                let _ = tx.send(Ok((status, bytes)));
+                            }
+                        }
+                        return;
+                    }
                     if let Some(obj) = msg.as_object_mut() {
                         obj.remove("t");
                     }
@@ -539,6 +943,13 @@ impl OffscreenWebManager {
                     ipc_bridge.notify(&msg);
                 })
                 .with_on_page_load_handler(move |ev, url| {
+                    if view == RUST_FETCH_VIEW_ID && matches!(ev, wry::PageLoadEvent::Finished) {
+                        nav_bridge.queue_webview_cmd(json!({
+                            "wv": "rustFetchReady",
+                            "loadedUrl": url,
+                        }));
+                        return;
+                    }
                     let kind = match ev {
                         wry::PageLoadEvent::Started => "pageStarted",
                         wry::PageLoadEvent::Finished => "pageFinished",
@@ -956,14 +1367,14 @@ pub(crate) mod native {
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::time::{Duration, Instant};
     use webkit2gtk::{
-        SettingsExt, URIResponseExt, UserContentInjectedFrames, UserContentManagerExt, UserScript,
-        UserScriptInjectionTime, WebResourceExt, WebViewExt,
+        CacheModel, SettingsExt, URIResponseExt, UserContentInjectedFrames, UserContentManagerExt,
+        UserScript, UserScriptInjectionTime, WebContextExt, WebResourceExt, WebViewExt,
     };
     use wry::{WebView, WebViewBuilderExtUnix, WebViewExtUnix};
 
     static ACTIVE_COUNT: AtomicUsize = AtomicUsize::new(0);
     static IDLE_SINCE: Mutex<Option<Instant>> = Mutex::new(None);
-    const CONTEXT_GRACE_PERIOD: Duration = Duration::from_secs(15);
+    const CONTEXT_GRACE_PERIOD: Duration = Duration::from_secs(3);
 
     pub fn start(cx: &mut App) {
         if std::env::var_os("WEBKIT_DISABLE_PROCESS_CACHE").is_none() {
@@ -1024,6 +1435,20 @@ pub(crate) mod native {
         host_win.show_all();
 
         let view = builder.build_gtk(&vbox)?;
+        {
+            let wk = view.webview();
+            if let Some(settings) = WebViewExt::settings(&wk) {
+                settings.set_enable_webgl(false);
+                settings.set_enable_accelerated_2d_canvas(false);
+                settings.set_enable_webaudio(false);
+                settings.set_enable_smooth_scrolling(false);
+                settings.set_enable_page_cache(false);
+                settings.set_enable_developer_extras(false);
+            }
+            if let Some(ctx) = wk.context() {
+                ctx.set_cache_model(CacheModel::DocumentViewer);
+            }
+        }
         *IDLE_SINCE.lock().unwrap() = None;
         ACTIVE_COUNT.fetch_add(1, Ordering::Relaxed);
 

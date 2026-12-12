@@ -217,13 +217,13 @@ fn compute_highlights(block: &RichBlock) -> Vec<(Range<usize>, HighlightStyle)> 
                 let mut style = HighlightStyle::default();
                 if is_bold {
                     style.font_weight = Some(FontWeight::SEMIBOLD);
-                    style.color = Some(crate::rgb(CLR_TEXT).into());
+                    style.color = Some(crate::hsla(CLR_TEXT, 1.0));
                 }
                 if is_italic {
                     style.font_style = Some(FontStyle::Italic);
                 }
                 if is_link {
-                    let accent: gpui::Hsla = crate::rgb(CLR_ACCENT_FG).into();
+                    let accent = crate::hsla(CLR_ACCENT_FG, 1.0);
                     style.color = Some(accent);
                     style.underline = Some(UnderlineStyle {
                         thickness: px(1.),

@@ -285,28 +285,45 @@ pub async fn chapters(http: &HttpClient, cfg: &SourceConfig, url: &str) -> Resul
 
     // Modern Madara sites load chapters via POST <manga_url>/ajax/chapters/ (or ?t=1)
     if list.is_empty() || cfg.selectors.use_new_chapter_endpoint.unwrap_or(false) {
+        let mut cf_err: Option<SourceError> = None;
         for suffix in ["/ajax/chapters/", "/ajax/chapters/?t=1"] {
             let ajax_url = format!("{}{suffix}", url.trim_end_matches('/'));
-            if let Ok(ajax_html) = http.post_form_text(&ajax_url, &[], &ajax_hdrs, Some(url)).await {
-                let mut ajax_list = parse_chapters_html(&ajax_html, cfg);
-                if ajax_list.is_empty() {
-                    let doc = parse_html(&ajax_html);
-                    for (ch_url, name) in collect_chapter_links(&doc, &cfg.base_url, url) {
-                        let name = if name.is_empty() { ch_url.clone() } else { name };
-                        ajax_list.push(Chapter {
-                            id: ch_url.clone(),
-                            number: extract_chapter_number(&name),
-                            name,
-                            url: ch_url,
-                            date_upload: None,
-                        });
+            match http.post_form_text(&ajax_url, &[], &ajax_hdrs, Some(url)).await {
+                Ok(ajax_html) => {
+                    let mut ajax_list = parse_chapters_html(&ajax_html, cfg);
+                    if ajax_list.is_empty() {
+                        let doc = parse_html(&ajax_html);
+                        for (ch_url, name) in collect_chapter_links(&doc, &cfg.base_url, url) {
+                            let name = if name.is_empty() { ch_url.clone() } else { name };
+                            ajax_list.push(Chapter {
+                                id: ch_url.clone(),
+                                number: extract_chapter_number(&name),
+                                name,
+                                url: ch_url,
+                                date_upload: None,
+                            });
+                        }
+                    }
+                    if !ajax_list.is_empty() {
+                        list = ajax_list;
+                        cf_err = None;
+                        break;
                     }
                 }
-                if !ajax_list.is_empty() {
-                    list = ajax_list;
-                    break;
+                Err(err @ SourceError::HttpStatus { status, cloudflare, .. })
+                    if cloudflare || status == 403 || status == 503 =>
+                {
+                    if cf_err.is_none() {
+                        cf_err = Some(err);
+                    }
                 }
+                Err(_) => {}
             }
+        }
+        if list.is_empty()
+            && let Some(err) = cf_err
+        {
+            return Err(err);
         }
     }
 

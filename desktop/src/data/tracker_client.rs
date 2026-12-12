@@ -1,4 +1,4 @@
-//! Tracker clients & OAuth/credential flows for MyAnimeList, AniList, Kitsu, and MangaUpdates.
+//! Tracker clients & OAuth/credential flows for MyAnimeList, AniList, Kitsu, Shikimori, Bangumi, MangaUpdates, and MangaBaka.
 
 use crate::store::{TrackerLink, epoch_ms};
 use serde::{Deserialize, Serialize};
@@ -12,8 +12,28 @@ use std::time::{Duration, Instant};
 pub const SVC_MAL: i64 = 1;
 pub const SVC_ANILIST: i64 = 2;
 pub const SVC_KITSU: i64 = 3;
+pub const SVC_SHIKIMORI: i64 = 4;
+pub const SVC_BANGUMI: i64 = 5;
 pub const SVC_MANGAUPDATES: i64 = 7;
-pub const ALL_SERVICES: [i64; 4] = [SVC_MAL, SVC_ANILIST, SVC_KITSU, SVC_MANGAUPDATES];
+pub const SVC_MANGABAKA: i64 = 11;
+pub const ALL_SERVICES: [i64; 7] = [
+    SVC_MAL,
+    SVC_ANILIST,
+    SVC_KITSU,
+    SVC_SHIKIMORI,
+    SVC_BANGUMI,
+    SVC_MANGAUPDATES,
+    SVC_MANGABAKA,
+];
+
+const SHIKIMORI_CID: &str = "qTrMBF5HtM_33Pv2Vm2fFmEaBUI_c3LvohyJ0beQ9pA";
+const SHIKIMORI_CSEC: &str = "MN_XHQK_aeSqduW_rB64cARi2fFoLGl-AgZ0iMD9zq0";
+const SHIKIMORI_API: &str = "https://shikimori.io/api";
+const BANGUMI_CID: &str = "bgm376667faf473119bb";
+const BANGUMI_CSEC: &str = "d74caf0b874ddd18e6c6e7fb86d77a06";
+const BANGUMI_API: &str = "https://api.bgm.tv";
+const MANGABAKA_CID: &str = "XPHAGXckIvAkFyoJqgqDbRcaKdQgUTMK";
+const MANGABAKA_API: &str = "https://api.mangabaka.org";
 
 const MAL_CID: &str = "ec51dd01e909b73bd7873a2e62e742b4";
 const ANILIST_CID: &str = "57476";
@@ -55,7 +75,10 @@ pub fn service_label(tracker: i64) -> &'static str {
         SVC_MAL => "MyAnimeList",
         SVC_ANILIST => "AniList",
         SVC_KITSU => "Kitsu",
+        SVC_SHIKIMORI => "Shikimori",
+        SVC_BANGUMI => "Bangumi",
         SVC_MANGAUPDATES => "MangaUpdates",
+        SVC_MANGABAKA => "MangaBaka",
         _ => "Tracker",
     }
 }
@@ -73,13 +96,17 @@ pub fn requires_password_auth(tracker: i64) -> bool {
 }
 
 fn status_reading(tracker: i64) -> i64 {
-    if tracker == SVC_MANGAUPDATES { 0 } else { STATE_READING }
+    match tracker {
+        SVC_MANGAUPDATES => 0,
+        SVC_BANGUMI => 3,
+        _ => STATE_READING,
+    }
 }
 
 fn status_planned(tracker: i64) -> i64 {
     match tracker {
         SVC_MAL => 6,
-        SVC_MANGAUPDATES => 1,
+        SVC_MANGAUPDATES | SVC_BANGUMI => 1,
         _ => 5,
     }
 }
@@ -87,7 +114,7 @@ fn status_planned(tracker: i64) -> i64 {
 fn status_reread(tracker: i64) -> Option<i64> {
     match tracker {
         SVC_MAL => Some(7),
-        SVC_ANILIST => Some(6),
+        SVC_ANILIST | SVC_SHIKIMORI | SVC_MANGABAKA => Some(6),
         _ => None,
     }
 }
@@ -102,11 +129,13 @@ pub fn normalized_status_label(tracker: i64, status: i64) -> &'static str {
     } else if status_reread(tracker) == Some(status) {
         "Re-reading"
     } else if (tracker == SVC_MANGAUPDATES && status == 4)
-        || (tracker != SVC_MANGAUPDATES && status == STATE_ON_HOLD)
+        || (tracker == SVC_BANGUMI && status == 4)
+        || (!matches!(tracker, SVC_MANGAUPDATES | SVC_BANGUMI) && status == STATE_ON_HOLD)
     {
         "On Hold"
     } else if (tracker == SVC_MANGAUPDATES && status == 3)
-        || (tracker != SVC_MANGAUPDATES && status == STATE_DROPPED)
+        || (tracker == SVC_BANGUMI && status == 5)
+        || (!matches!(tracker, SVC_MANGAUPDATES | SVC_BANGUMI) && status == STATE_DROPPED)
     {
         "Dropped"
     } else {
@@ -115,10 +144,10 @@ pub fn normalized_status_label(tracker: i64, status: i64) -> &'static str {
 }
 
 pub fn statuses(tracker: i64) -> Vec<(i64, &'static str)> {
-    let (hold, drop) = if tracker == SVC_MANGAUPDATES {
-        (4, 3)
-    } else {
-        (STATE_ON_HOLD, STATE_DROPPED)
+    let (hold, drop) = match tracker {
+        SVC_MANGAUPDATES => (4, 3),
+        SVC_BANGUMI => (4, 5),
+        _ => (STATE_ON_HOLD, STATE_DROPPED),
     };
     let mut list = vec![
         (status_reading(tracker), "Reading"),
@@ -135,7 +164,7 @@ pub fn statuses(tracker: i64) -> Vec<(i64, &'static str)> {
 
 pub fn extract_score(t: &TrackerLink) -> i64 {
     match t.tracker {
-        SVC_ANILIST => (t.score / 10.0).round() as i64,
+        SVC_ANILIST | SVC_MANGABAKA => (t.score / 10.0).round() as i64,
         SVC_KITSU => (t.score / 2.0).round() as i64,
         _ => t.score.round() as i64,
     }
@@ -143,7 +172,7 @@ pub fn extract_score(t: &TrackerLink) -> i64 {
 
 pub fn update_track_score(t: &mut TrackerLink, ten_scale: i64) {
     let scale = match t.tracker {
-        SVC_ANILIST => 10.0,
+        SVC_ANILIST | SVC_MANGABAKA => 10.0,
         SVC_KITSU => 2.0,
         _ => 1.0,
     };
@@ -190,22 +219,40 @@ fn pct_encode(raw: &str) -> String {
 }
 
 fn oauth_redirect(tracker: i64) -> String {
-    let path = if tracker == SVC_MAL { "mal" } else { "anilist" };
+    let path = match tracker {
+        SVC_MAL => "mal",
+        SVC_SHIKIMORI => "shikimori",
+        SVC_BANGUMI => "bangumi",
+        SVC_MANGABAKA => "mangabaka",
+        _ => "anilist",
+    };
     format!("http://localhost:{CALLBACK_PORT}/{path}")
 }
 
 pub fn oauth_authorize_url(tracker: i64) -> Result<(String, String, String), String> {
     let state = gen_hex(16)?;
     let verifier = gen_hex(48)?;
-    let url = if tracker == SVC_MAL {
-        format!(
+    let url = match tracker {
+        SVC_MAL => format!(
             "https://myanimelist.net/v1/oauth2/authorize?response_type=code&client_id={MAL_CID}&code_challenge={verifier}&code_challenge_method=plain&state={state}&redirect_uri={}",
             pct_encode(&oauth_redirect(SVC_MAL))
-        )
-    } else {
-        format!(
+        ),
+        SVC_SHIKIMORI => format!(
+            "https://shikimori.io/oauth/authorize?client_id={SHIKIMORI_CID}&redirect_uri={}&response_type=code",
+            pct_encode(&oauth_redirect(SVC_SHIKIMORI))
+        ),
+        SVC_BANGUMI => format!(
+            "https://bgm.tv/oauth/authorize?client_id={BANGUMI_CID}&response_type=code&redirect_uri={}",
+            pct_encode(&oauth_redirect(SVC_BANGUMI))
+        ),
+        SVC_MANGABAKA => format!(
+            "https://mangabaka.org/auth/oauth2/authorize?client_id={MANGABAKA_CID}&response_type=code&redirect_uri={}&scope={}&state={state}",
+            pct_encode(&oauth_redirect(SVC_MANGABAKA)),
+            pct_encode("library.read library.write offline_access openid")
+        ),
+        _ => format!(
             "https://anilist.co/api/v2/oauth/authorize?client_id={ANILIST_CID}&response_type=token"
-        )
+        ),
     };
     Ok((url, state, verifier))
 }
@@ -543,7 +590,10 @@ fn gql_call(endpoint: &str, login: &AuthToken, query: &str, vars: Value) -> Resu
 pub fn search(tracker: i64, login: &AuthToken, query: &str) -> Result<Vec<TrackerMatch>, String> {
     match tracker {
         SVC_KITSU => kitsu::search(login, query),
+        SVC_SHIKIMORI => shikimori::search(login, query),
+        SVC_BANGUMI => bangumi::search(login, query),
         SVC_MANGAUPDATES => mangaupdates::search(login, query),
+        SVC_MANGABAKA => mangabaka::search(login, query),
         SVC_MAL => mal::search(login, query),
         _ => anilist::search(login, query),
     }
@@ -561,7 +611,10 @@ pub fn bind(tracker: i64, login: &AuthToken, found: &TrackerMatch, read: f32) ->
 
     let existing = match tracker {
         SVC_KITSU => kitsu::fetch_entry(login, &mut track)?,
+        SVC_SHIKIMORI => shikimori::fetch_entry(login, &mut track)?,
+        SVC_BANGUMI => bangumi::fetch_entry(login, &mut track)?,
         SVC_MANGAUPDATES => mangaupdates::fetch_entry(login, &mut track),
+        SVC_MANGABAKA => mangabaka::fetch_entry(login, &mut track)?,
         SVC_MAL => mal::fetch_entry(login, &mut track)?,
         _ => anilist::fetch_entry(login, &mut track)?,
     };
@@ -588,7 +641,10 @@ pub fn bind(tracker: i64, login: &AuthToken, found: &TrackerMatch, read: f32) ->
 pub fn push(login: &AuthToken, t: &mut TrackerLink) -> Result<(), String> {
     match t.tracker {
         SVC_KITSU => kitsu::push_entry(login, t),
+        SVC_SHIKIMORI => shikimori::push_entry(login, t),
+        SVC_BANGUMI => bangumi::push_entry(login, t),
         SVC_MANGAUPDATES => mangaupdates::push_entry(login, t),
+        SVC_MANGABAKA => mangabaka::push_entry(login, t),
         SVC_MAL => mal::push_entry(login, t),
         _ => anilist::push_entry(login, t),
     }
@@ -1044,5 +1100,223 @@ mod tests {
             unescape_html("Sample Series: Vol. 1 &amp; &quot;Extra&quot;"),
             "Sample Series: Vol. 1 & \"Extra\""
         );
+    }
+
+    #[test]
+    fn test_extended_trackers_statuses_and_scores() {
+        assert_eq!(ALL_SERVICES.len(), 7);
+        assert_eq!(service_label(SVC_SHIKIMORI), "Shikimori");
+        assert_eq!(service_label(SVC_BANGUMI), "Bangumi");
+        assert_eq!(service_label(SVC_MANGABAKA), "MangaBaka");
+
+        let mut mb_entry = TrackerLink {
+            tracker: SVC_MANGABAKA,
+            ..TrackerLink::default()
+        };
+        update_track_score(&mut mb_entry, 9);
+        assert_eq!((mb_entry.score, extract_score(&mb_entry)), (90.0, 9));
+
+        assert_eq!(normalized_status_label(SVC_BANGUMI, 1), "Plan to Read");
+        assert_eq!(normalized_status_label(SVC_BANGUMI, 3), "Reading");
+    }
+}
+
+mod shikimori {
+    use super::*;
+
+    fn to_api_status(status: i64) -> &'static str {
+        match status {
+            2 => "completed",
+            3 => "on_hold",
+            4 => "dropped",
+            5 => "planned",
+            6 => "rewatching",
+            _ => "watching",
+        }
+    }
+
+    fn from_api_status(s: &str) -> i64 {
+        match s {
+            "completed" => 2,
+            "on_hold" => 3,
+            "dropped" => 4,
+            "planned" => 5,
+            "rewatching" => 6,
+            _ => 1,
+        }
+    }
+
+    pub fn search(login: &AuthToken, query: &str) -> Result<Vec<TrackerMatch>, String> {
+        let url = format!("{SHIKIMORI_API}/mangas?order=popularity&limit=20&search={}", pct_encode(query));
+        let data = rest_json(login, "GET", &url, None)?;
+        let Some(arr) = data.as_array() else { return Ok(Vec::new()); };
+        Ok(arr.iter().filter_map(|m| {
+            let id = m["id"].as_i64()?;
+            let title = m["name"].as_str().unwrap_or_default().to_string();
+            let path = m["url"].as_str().unwrap_or_default();
+            Some(TrackerMatch {
+                id,
+                title,
+                kind: m["kind"].as_str().unwrap_or("manga").to_string(),
+                year: m["aired_on"].as_str().and_then(|s| s.get(..4)).unwrap_or_default().to_string(),
+                chapters: m["chapters"].as_i64().unwrap_or(0),
+                url: format!("https://shikimori.io{path}"),
+            })
+        }).collect())
+    }
+
+    pub fn fetch_entry(login: &AuthToken, track: &mut TrackerLink) -> Result<Option<()>, String> {
+        let url = format!(
+            "{SHIKIMORI_API}/v2/user_rates?user_id={}&target_id={}&target_type=Manga",
+            login.user_id, track.media_id
+        );
+        let data = rest_json(login, "GET", &url, None)?;
+        let Some(first) = data.as_array().and_then(|a| a.first()) else {
+            return Ok(None);
+        };
+        let rate_id = first["id"].as_i64();
+        track.remote_id = rate_id.unwrap_or(0);
+        track.status = from_api_status(first["status"].as_str().unwrap_or("watching"));
+        track.last_read = first["chapters"].as_f64().unwrap_or(0.0) as f32;
+        track.score = first["score"].as_f64().unwrap_or(0.0) as f32;
+        Ok(Some(()))
+    }
+
+    pub fn push_entry(login: &AuthToken, track: &mut TrackerLink) -> Result<(), String> {
+        let body = json!({
+            "user_rate": {
+                "user_id": login.user_id.to_string(),
+                "target_id": track.media_id,
+                "target_type": "Manga",
+                "chapters": track.last_read.round() as i64,
+                "score": track.score.round() as i64,
+                "status": to_api_status(track.status),
+            }
+        });
+        let res = rest_json(login, "POST", &format!("{SHIKIMORI_API}/v2/user_rates"), Some(body))?;
+        if let Some(id) = res["id"].as_i64() {
+            track.remote_id = id;
+        }
+        Ok(())
+    }
+}
+
+mod bangumi {
+    use super::*;
+
+    pub fn search(login: &AuthToken, query: &str) -> Result<Vec<TrackerMatch>, String> {
+        let body = json!({ "keyword": query, "sort": "match", "filter": { "type": [1] } });
+        let data = rest_json(login, "POST", &format!("{BANGUMI_API}/v0/search/subjects?limit=20"), Some(body))?;
+        let Some(arr) = data["data"].as_array() else { return Ok(Vec::new()); };
+        Ok(arr.iter().filter_map(|m| {
+            let id = m["id"].as_i64()?;
+            let title = m["name_cn"].as_str().filter(|s| !s.is_empty())
+                .or_else(|| m["name"].as_str())
+                .unwrap_or_default().to_string();
+            Some(TrackerMatch {
+                id,
+                title,
+                kind: "manga".to_string(),
+                year: m["date"].as_str().and_then(|s| s.get(..4)).unwrap_or_default().to_string(),
+                chapters: m["eps"].as_i64().unwrap_or(0),
+                url: format!("https://bgm.tv/subject/{id}"),
+            })
+        }).collect())
+    }
+
+    pub fn fetch_entry(login: &AuthToken, track: &mut TrackerLink) -> Result<Option<()>, String> {
+        let url = format!("{BANGUMI_API}/v0/users/{}/collections/{}", login.user_id, track.media_id);
+        let Ok(data) = rest_json(login, "GET", &url, None) else {
+            return Ok(None);
+        };
+        track.status = data["type"].as_i64().unwrap_or(3);
+        track.last_read = data["ep_status"].as_f64().unwrap_or(0.0) as f32;
+        track.score = data["rate"].as_f64().unwrap_or(0.0) as f32;
+        Ok(Some(()))
+    }
+
+    pub fn push_entry(login: &AuthToken, track: &mut TrackerLink) -> Result<(), String> {
+        let url = format!("{BANGUMI_API}/v0/users/-/collections/{}", track.media_id);
+        let body = json!({
+            "type": if track.status > 0 { track.status } else { 3 },
+            "rate": (track.score.round() as i64).clamp(0, 10),
+            "ep_status": track.last_read.round() as i64,
+            "private": false,
+        });
+        let _ = rest_json(login, "POST", &url, Some(body))?;
+        Ok(())
+    }
+}
+
+mod mangabaka {
+    use super::*;
+
+    fn to_api_status(status: i64) -> &'static str {
+        match status {
+            2 => "completed",
+            3 => "paused",
+            4 => "dropped",
+            5 => "plan_to_read",
+            6 => "rereading",
+            _ => "reading",
+        }
+    }
+
+    fn from_api_status(s: &str) -> i64 {
+        match s {
+            "completed" => 2,
+            "paused" => 3,
+            "dropped" => 4,
+            "plan_to_read" => 5,
+            "rereading" => 6,
+            _ => 1,
+        }
+    }
+
+    pub fn search(login: &AuthToken, query: &str) -> Result<Vec<TrackerMatch>, String> {
+        let url = format!("{MANGABAKA_API}/v1/series/search?q={}&type_not=novel", pct_encode(query));
+        let data = rest_json(login, "GET", &url, None)?;
+        let Some(arr) = data["data"].as_array() else { return Ok(Vec::new()); };
+        Ok(arr.iter().filter_map(|m| {
+            let id = m["id"].as_i64()?;
+            let title = m["title"].as_str().unwrap_or_default().to_string();
+            Some(TrackerMatch {
+                id,
+                title,
+                kind: m["type"].as_str().unwrap_or("manga").to_string(),
+                year: m["year"].as_i64().map(|y| y.to_string()).unwrap_or_default(),
+                chapters: m["total_chapters"].as_i64().unwrap_or(0),
+                url: format!("https://mangabaka.org/{id}"),
+            })
+        }).collect())
+    }
+
+    pub fn fetch_entry(login: &AuthToken, track: &mut TrackerLink) -> Result<Option<()>, String> {
+        let url = format!("{MANGABAKA_API}/v1/my/library/{}", track.media_id);
+        let Ok(resp) = rest_json(login, "GET", &url, None) else {
+            return Ok(None);
+        };
+        let d = &resp["data"];
+        if d.is_null() {
+            return Ok(None);
+        }
+        track.status = from_api_status(d["state"].as_str().unwrap_or("reading"));
+        track.last_read = d["progress_chapter"].as_f64().unwrap_or(0.0) as f32;
+        track.score = d["rating"].as_f64().unwrap_or(0.0) as f32;
+        Ok(Some(()))
+    }
+
+    pub fn push_entry(login: &AuthToken, track: &mut TrackerLink) -> Result<(), String> {
+        let url = format!("{MANGABAKA_API}/v1/my/library/{}", track.media_id);
+        let mut body = serde_json::Map::new();
+        body.insert("state".into(), json!(to_api_status(track.status)));
+        if track.last_read > 0.0 {
+            body.insert("progress_chapter".into(), json!(track.last_read));
+        }
+        if track.score > 0.0 {
+            body.insert("rating".into(), json!((track.score.round() as i64).clamp(0, 100)));
+        }
+        let _ = rest_json(login, "PATCH", &url, Some(Value::Object(body)))?;
+        Ok(())
     }
 }

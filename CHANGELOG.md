@@ -4,6 +4,50 @@ All notable changes to **Kuroha Desktop** (`kuroha.xrnix.app`) are documented in
 
 ---
 
+## [0.8.3] — 2026-12-13
+
+All-platform release for Linux (Flatpak + Tarball), Windows (Installer + Portable), and macOS (Apple Silicon DMG).
+
+### Performance, GPUI & Runtime
+- **Low-Memory GPUI Backend**: Switched `gpui` / `gpui_platform` to standalone `xrnix/kuroha-gpui` (`0.2.2` Blade) for reduced idle and active memory usage.
+- **CPU Spike Fix**: Guarded `source_browse` pagination trigger to stop scheduling redundant deferred tasks on every render frame.
+- **On-Demand JRE & Single-Flight Caching**: Added `jvm_runtime.rs` for on-demand Adoptium JRE provisioning and `flights.rs` single-flight request deduplication.
+- **WebKitGTK Memory Tuning**: Stripped `webview_mgr.rs` settings to minimize background WebKit process memory.
+
+### Sync, Trackers, Local Media & Sources
+- **Google Drive Sync & Trackers**: Updated `gdrive_sync.rs` toward Android parity with build-time client configuration (`build.rs`) and expanded `tracker_client.rs`.
+- **Local Media Metadata**: Added `kuroha-media/src/local_metadata.rs` for `.cbz`/`.zip`/`.epub` and `ComicInfo.xml` metadata parsing.
+- **Pure-Rust Source Engine (`kuroha-sources`)**: Added `mangaswat` and `servers` modules, expanded `html.rs` / `tier3` gallery extraction, and improved chapter pagination and Cloudflare error propagation across Tier 1 engines.
+
+---
+
+## [0.8.2] — 2026-12-10
+
+All-platform release for Linux (Flatpak + Tarball), Windows (Installer + Portable), and macOS (Apple Silicon DMG).
+
+### Pure-Rust Source Engine (`kuroha-sources`)
+- **Comix Support**: Added native `Comix` Tier 1 engine (`crates/kuroha-sources/src/tier1/comix.rs`) wired into `CmsEngine`.
+- **Tier 1 / Tier 2 / Tier 3 Hardening**:
+  - Updated HTTP client (`http.rs`) and `source_check` audit tooling.
+  - Improved HTML/JSON parsing across `html.rs`, `tier1/` (`madara`, `mangathemesia`, `html_cms`, `keyoapp`, `gigaviewer`, `guya`, `mangaplus`, `mangapill`, `niadd`, `pizzareader`, `solomanga`, `tcbscans`, `toomics`, `duckscans`, `dbmultiverse`, `leagueoflegends`, `mangamillion`, `mangapluscreators`, `rokuhentai`, `thelibraryofohara`), `tier2`, and `tier3` QuickJS fallback paths.
+- **Packaging**: Added `v0.8.2` AppStream metadata and bumped desktop/media/installer versions to `0.8.2`.
+
+---
+
+## [0.8.1] — 2026-12-08
+
+### Pure-Rust + QuickJS Engine & Brand Catalog
+- **Pure-Rust Source Engine (`kuroha-sources`)**: Added standalone Tier 1 CMS engines (`batoto`, `comiciviewer`, `MangaBox` JSON chapter API, `FmReader` CSS `background-image` + `data-enc` decoding, and dozens of site engines), Tier 2 declarative specs, and Tier 3 embedded QuickJS runtime with interrupt guards.
+- **Unified Brand Model & Lazy Bridge**: Grouped language/domain variants into `BrandGroup`s with favicon badges, language toggles, and custom mirror selection (`brand_prefs.json`), plus `SourceEngineMode` (`RustOnly` | `JvmOnly` | `Both`) keeping idle RAM at 0 MB for inactive engines.
+- **Unified Repositories**: Single **Add Extension Repository** flow auto-detecting Ed25519-signed Kuroha `index.json` (pinned public key, zero baked-in source URLs) and Mihon/Keiyoushi `index.min.json` / `index.pb`.
+
+### Sync, Reader, Flatpak & Fixes
+- **Google Drive Sync**: Added cross-platform Google Drive `appDataFolder` sync compatible with Kuroha Android Schema v3 (loopback OAuth + PKCE, OS keyring refresh token storage, selective sync).
+- **Reader & Privacy**: Added reader background themes (`Default`, `OLED Black`, `Sepia`, `White`), night dimming, warm eye-care tint, webtoon side margins, global Incognito mode, and local reading statistics.
+- **Flatpak & Network Fixes**: Upgraded Flatpak runtime to GNOME 49, disabled WebKit DMA-BUF renderer for `OffscreenWindow`, fixed `XDG_DATA_HOME` persistence + flush-on-exit, handled gzip/non-UTF-8/protobuf repo-add responses, and fixed Linux `apt-get` timeouts in release CI.
+
+---
+
 ## [0.8.0] — 2026-12-06 (First Public Beta)
 
 This is the first public beta release of **Kuroha Desktop** for Linux, Windows, and macOS (Apple Silicon).

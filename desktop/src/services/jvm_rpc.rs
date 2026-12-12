@@ -62,7 +62,7 @@ fn spawn_jvm_process(
     std::os::windows::process::CommandExt::creation_flags(&mut proc_cmd, 0x0800_0000);
 
     let heap_flags = format!(
-        "-Xms8m -Xmx{heap_mb}m -XX:+UseSerialGC -XX:MaxHeapFreeRatio=20 -XX:MinHeapFreeRatio=10 -XX:-ShrinkHeapInSteps"
+        "-Xms4m -Xmx{heap_mb}m -XX:+UseSerialGC -XX:MaxHeapFreeRatio=15 -XX:MinHeapFreeRatio=5 -XX:-ShrinkHeapInSteps -XX:MaxMetaspaceSize=40m -XX:CompressedClassSpaceSize=16m -XX:ReservedCodeCacheSize=16m -Xss256k"
     );
     let mut child_proc = proc_cmd
         .arg(data_dir)
@@ -260,6 +260,10 @@ impl JvmBridge {
         self.wv_rx.lock().unwrap().take()
     }
 
+    pub fn queue_webview_cmd(&self, cmd: Value) {
+        let _ = self.wv_tx.unbounded_send(cmd);
+    }
+
     pub fn notify(&self, event: &Value) {
         if let Ok(mut guard) = self.jvm.lock()
             && let Some(proc_handle) = guard.as_mut()
@@ -339,7 +343,7 @@ pub fn detect_heap_mb() -> u32 {
 }
 
 fn compute_heap_mb(ram_bytes: u64) -> u32 {
-    ((ram_bytes >> 27) as u32).clamp(64, 96)
+    ((ram_bytes >> 28) as u32).clamp(32, 48)
 }
 
 pub fn launcher_path() -> PathBuf {

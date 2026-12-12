@@ -130,39 +130,55 @@ pub async fn chapters(http: &HttpClient, cfg: &SourceConfig, id: &str) -> Result
         let Some(source_id) = prov.get("sourceId").and_then(|v| v.as_str()) else {
             continue;
         };
-        let mut ch_url = format!(
-            "{api}/manga/{manga_id}/chapters?source={source_id}&limit=100&offset=0"
-        );
-        if sl != "all" {
-            ch_url.push_str(&format!("&language={sl}"));
-        }
-        if let Ok(json) = http.get_json::<Value>(&ch_url, &cfg.headers, Some(&cfg.base_url)).await {
-            if let Some(items) = json.get("items").and_then(|v| v.as_array()) {
-                for ch in items {
-                    let Some(cid) = ch.get("id").and_then(|v| v.as_str()) else {
-                        continue;
+        for page_idx in 0u32..50 {
+            let offset = page_idx * 100;
+            let mut ch_url = format!(
+                "{api}/manga/{manga_id}/chapters?source={source_id}&limit=100&offset={offset}"
+            );
+            if sl != "all" {
+                ch_url.push_str(&format!("&language={sl}"));
+            }
+            match http.get_json::<Value>(&ch_url, &cfg.headers, Some(&cfg.base_url)).await {
+                Ok(json) => {
+                    let Some(items) = json.get("items").and_then(|v| v.as_array()) else {
+                        break;
                     };
-                    let num = ch
-                        .get("chapterNumber")
-                        .or_else(|| ch.get("number"))
-                        .and_then(|v| v.as_f64())
-                        .map(|n| n as f32);
-                    let title = ch
-                        .get("title")
-                        .and_then(|v| v.as_str())
-                        .filter(|s| !s.is_empty())
-                        .map(|s| s.to_string())
-                        .unwrap_or_else(|| {
-                            num.map(|n| format!("Ch. {n}")).unwrap_or_else(|| cid.to_string())
+                    let count = items.len();
+                    for ch in items {
+                        let Some(cid) = ch.get("id").and_then(|v| v.as_str()) else {
+                            continue;
+                        };
+                        let num = ch
+                            .get("chapterNumber")
+                            .or_else(|| ch.get("number"))
+                            .and_then(|v| v.as_f64())
+                            .map(|n| n as f32);
+                        let title = ch
+                            .get("title")
+                            .and_then(|v| v.as_str())
+                            .filter(|s| !s.is_empty())
+                            .map(|s| s.to_string())
+                            .unwrap_or_else(|| {
+                                num.map(|n| format!("Ch. {n}")).unwrap_or_else(|| cid.to_string())
+                            });
+                        out.push(Chapter {
+                            id: cid.to_string(),
+                            name: title,
+                            number: num,
+                            url: format!("{cid}|{source_id}"),
+                            date_upload: None,
                         });
-                    out.push(Chapter {
-                        id: cid.to_string(),
-                        name: title,
-                        number: num,
-                        url: format!("{cid}|{source_id}"),
-                        date_upload: None,
-                    });
+                    }
+                    if count < 100 {
+                        break;
+                    }
                 }
+                Err(err @ SourceError::HttpStatus { status, cloudflare, .. })
+                    if cloudflare || status == 403 || status == 503 =>
+                {
+                    return Err(err);
+                }
+                Err(_) => break,
             }
         }
         if !out.is_empty() {

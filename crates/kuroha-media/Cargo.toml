@@ -1,6 +1,6 @@
 [package]
 name = "kuroha-media"
-version = "0.8.2"
+version = "0.8.3"
 edition = "2024"
 
 [dependencies]
@@ -11,6 +11,7 @@ image = { version = "0.25", default-features = false, features = ["bmp", "gif", 
 jxl-oxide = { version = "0.12", features = ["image"] }
 memmap2 = "0.9"
 pollster = "0.4"
+quick-xml = "0.41"
 rayon = "1"
 sevenz-rust2 = "0.25"
 tar = "0.4"

@@ -52,25 +52,27 @@ fn rail_row(
         .text_color(crate::rgb(if active { CLR_TEXT } else { CLR_MUTED }))
         .when(active, |d| {
             d.bg(crate::rgb(CLR_HOVER))
+                .border_1()
+                .border_color(crate::rgb(CLR_LINE))
                 .font_weight(FontWeight::MEDIUM)
         })
         .hover(|s| {
             s.bg(crate::rgb(CLR_HOVER))
                 .text_color(crate::rgb(CLR_TEXT))
         })
+        .active(|s| s.opacity(0.85))
         .when(active, |d| {
             let stick_key = label.clone();
             d.child(
                 div()
                     .absolute()
                     .left_0()
-                    .w(u(2.5))
-                    .rounded_r(u(1.0))
+                    .w(u(3.0))
+                    .rounded_r(u(1.5))
                     .bg(crate::rgb(CLR_ACCENT))
                     .with_animation(
                         SharedString::from(format!("rail-stick-{stick_key}")),
-                        Animation::new(std::time::Duration::from_millis(340))
-                            .with_easing(gpui::ease_out_quint()),
+                        crate::fast_anim(),
                         |el, t| {
                             let inset = 17.0 - 9.0 * t;
                             el.top(u(inset)).bottom(u(inset)).opacity(t)
@@ -176,25 +178,9 @@ impl Root {
     }
 
     fn render_brand_header(&self, collapsed: bool, cx: &mut Context<Self>) -> AnyElement {
-        let emblem = crate::titlebar::drag_handle(
-            div()
-                .flex_none()
-                .flex()
-                .items_center()
-                .when(!collapsed, |d| {
-                    d.px(u(4.0)).child(
-                        div()
-                            .font_family(crate::fonts::mono())
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_size(u(17.5))
-                            .text_color(crate::rgb(CLR_TEXT))
-                            .child("Kuroha"),
-                    )
-                }),
-        );
-
         let collapse_btn = div()
             .id("collapse")
+            .flex_none()
             .size(u(30.0))
             .rounded(u(crate::R_SM))
             .flex()
@@ -220,17 +206,29 @@ impl Root {
             })
             .on_click(cx.listener(|view, _, _, cx| view.toggle_nav_rail(cx)));
 
-        div()
+        let search_btn = self.render_search_trigger(collapsed, cx);
+
+        let header = div()
             .pb(u(10.0))
             .border_b_1()
             .border_color(crate::rgb(CLR_RULE))
-            .flex()
-            .items_center()
-            .justify_between()
-            .when(collapsed, |d| d.flex_col().gap(u(10.0)))
-            .child(emblem)
-            .child(collapse_btn)
-            .into_any_element()
+            .flex();
+        if collapsed {
+            header
+                .flex_col()
+                .items_center()
+                .gap(u(8.0))
+                .child(collapse_btn)
+                .child(search_btn)
+                .into_any_element()
+        } else {
+            header
+                .items_center()
+                .gap(u(8.0))
+                .child(div().flex_1().min_w_0().child(search_btn))
+                .child(collapse_btn)
+                .into_any_element()
+        }
     }
 
     fn render_search_trigger(&self, collapsed: bool, cx: &mut Context<Self>) -> AnyElement {
@@ -242,8 +240,9 @@ impl Root {
         div()
             .id("side-search")
             .flex_none()
-            .h(u(38.0))
-            .px(u(12.0))
+            .h(u(34.0))
+            .when(collapsed, |d| d.w(u(34.0)).justify_center().px_0())
+            .when(!collapsed, |d| d.w_full().px(u(10.0)))
             .rounded(u(crate::R_SM))
             .border_1()
             .border_color(crate::rgb(CLR_LINE))
@@ -251,7 +250,6 @@ impl Root {
             .flex()
             .items_center()
             .gap(u(8.0))
-            .when(collapsed, |d| d.justify_center().px_0())
             .text_color(crate::rgb(CLR_MUTED))
             .cursor_pointer()
             .hover(|s| {
@@ -261,14 +259,14 @@ impl Root {
             })
             .child(find_ext_icon())
             .when(!collapsed, |d| {
-                d.child(div().flex_1().text_size(u(14.0)).child("Search"))
+                d.child(div().flex_1().min_w_0().truncate().text_size(u(13.5)).child("Search"))
                     .child(
                         div()
                             .font_family(crate::fonts::mono())
-                            .text_size(u(11.5))
+                            .text_size(u(11.0))
                             .text_color(crate::rgb(CLR_MUTED))
-                            .px(u(6.0))
-                            .py(u(2.0))
+                            .px(u(5.0))
+                            .py(u(1.5))
                             .border_1()
                             .border_color(crate::rgb(CLR_LINE))
                             .rounded(u(4.0))
@@ -432,16 +430,7 @@ impl Root {
                     .child(nav_item(Tab::DiscoverView, "icons/compass.svg", "Explore", cx)),
             )
             .when(source_rows.is_empty(), |d| {
-                d.child(
-                    div()
-                        .flex_1()
-                        .pt(u(8.0))
-                        .border_t_1()
-                        .border_color(crate::rgb(CLR_RULE))
-                        .flex()
-                        .flex_col()
-                        .child(self.render_search_trigger(collapsed, cx)),
-                )
+                d.child(div().flex_1())
             })
             .when(!source_rows.is_empty(), |d| {
                 d.child(
@@ -457,7 +446,6 @@ impl Root {
                         .when(!collapsed, |d| {
                             d.child(group_caption("SOURCES", Some(source_count)))
                         })
-                        .child(self.render_search_trigger(collapsed, cx))
                         .child(
                             div()
                                 .id("side-sources")
@@ -507,8 +495,8 @@ impl Root {
             }))
             .with_animation(
                 ("sidebar-grace", self.sidebar_moves),
-                Animation::new(std::time::Duration::from_millis(420))
-                    .with_easing(gpui::ease_out_quint()),
+                Animation::new(std::time::Duration::from_millis(260))
+                    .with_easing(crate::ease_out_expo),
                 move |d, t| {
                     let width = from_w + (end_w - from_w) * t;
                     update_rail_width(width);

@@ -189,17 +189,37 @@ pub async fn details(http: &HttpClient, cfg: &SourceConfig, url: &str) -> Result
 
 pub async fn chapters(http: &HttpClient, cfg: &SourceConfig, url: &str) -> Result<Vec<Chapter>> {
     let cid = comic_id_from_url(url)?;
-    let api_url = format!(
-        "{}/v3.0/mobile-app/chapter?filter[comic_id]={cid}&offset=1&limit=100&order_by=asc&sort_by=sequence_number",
-        api_base(cfg)
-    );
-    let json = api_get(http, cfg, &api_url).await?;
-    let list = json
-        .get("result")
-        .and_then(|r| r.get("list"))
-        .and_then(|l| l.as_array())
-        .ok_or_else(|| SourceError::ParseMismatch("Toonsutra missing chapters list".into()))?;
-    let out: Vec<Chapter> = list
+    let mut all_items = Vec::new();
+    let mut page = 1u64;
+    let mut page_count = 1u64;
+    loop {
+        let api_url = format!(
+            "{}/v3.0/mobile-app/chapter?filter[comic_id]={cid}&offset={page}&limit=100&order_by=asc&sort_by=sequence_number",
+            api_base(cfg)
+        );
+        let json = api_get(http, cfg, &api_url).await?;
+        let res = json
+            .get("result")
+            .ok_or_else(|| SourceError::ParseMismatch("Toonsutra missing result".into()))?;
+        if page == 1 {
+            page_count = res
+                .get("page_count")
+                .or_else(|| res.get("pageCount"))
+                .and_then(|v| v.as_u64())
+                .unwrap_or(1)
+                .min(100);
+        }
+        let list = res
+            .get("list")
+            .and_then(|l| l.as_array())
+            .ok_or_else(|| SourceError::ParseMismatch("Toonsutra missing chapters list".into()))?;
+        all_items.extend(list.iter().cloned());
+        if page >= page_count || list.is_empty() {
+            break;
+        }
+        page += 1;
+    }
+    let out: Vec<Chapter> = all_items
         .iter()
         .filter_map(|c| {
             let price = c.get("price").and_then(|v| v.as_u64()).unwrap_or(0);

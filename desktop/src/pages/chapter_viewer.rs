@@ -10,7 +10,7 @@ use gpui::{
     AnyElement, Bounds, Context, DispatchPhase, Entity, EventEmitter, FocusHandle,
     FontWeight, InteractiveElement, IntoElement, KeyDownEvent, ListAlignment, ListOffset,
     ListState, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, ParentElement, Pixels,
-    Point, Render, RenderImage, ScrollEvent, ScrollStrategy, SharedString, Size,
+    Point, Render, RenderImage, ScrollWheelEvent, ScrollStrategy, SharedString, Size,
     StatefulInteractiveElement, Styled, UniformListScrollHandle, Window, canvas, div, img, list,
     prelude::FluentBuilder, px, relative, uniform_list,
 };
@@ -22,7 +22,7 @@ use std::time::{Duration, Instant};
 
 const STRIP_MAX_WIDTH: f32 = 900.0;
 const KEY_SCROLL_PX: f32 = 120.0;
-const WHEEL_SCROLL_PX: f32 = 80.0;
+const WHEEL_SCROLL_PX: f32 = 100.0;
 const MAX_ACTIVE_DECODES: usize = 2;
 const MAX_BYTE_PREFETCHES: usize = 3;
 
@@ -95,6 +95,7 @@ pub struct ChapterReader {
     decoded_viewport: Size<Pixels>,
     deferred_drops: Vec<Arc<RenderImage>>,
     prefetch_throttled: bool,
+    page_ratios: std::collections::HashMap<usize, f32>,
 }
 
 impl EventEmitter<ReaderSignal> for ChapterReader {}
@@ -154,6 +155,7 @@ impl ChapterReader {
             decoded_viewport: vp,
             deferred_drops: Vec::new(),
             prefetch_throttled: false,
+            page_ratios: std::collections::HashMap::new(),
         };
 
         if instance.store.read(cx).prefs().auto_fullscreen && !window.is_fullscreen() {
@@ -242,11 +244,36 @@ impl ChapterReader {
     }
 
     fn add_glide(&mut self, dy: f32, cx: &mut Context<Self>) {
-        if self.glide_delta == 0.0 {
+        let was_idle = self.glide_delta == 0.0;
+        if was_idle {
             self.glide_stamp = Instant::now();
         }
         self.glide_delta += dy;
         cx.notify();
+        if was_idle {
+            cx.spawn(async move |weak, cx| {
+                loop {
+                    cx.background_executor()
+                        .timer(Duration::from_millis(16))
+                        .await;
+                    let keep_going = weak
+                        .update(cx, |this, cx| {
+                            if this.glide_delta.abs() < 0.5 {
+                                this.glide_delta = 0.0;
+                                false
+                            } else {
+                                cx.notify();
+                                true
+                            }
+                        })
+                        .unwrap_or(false);
+                    if !keep_going {
+                        break;
+                    }
+                }
+            })
+            .detach();
+        }
     }
 
     fn load_chapter(&mut self, index: usize, start_page: usize, cx: &mut Context<Self>) {
@@ -259,6 +286,7 @@ impl ChapterReader {
         self.prefetch_throttled = false;
         self.epoch += 1;
         self.glide_delta = 0.0;
+        self.page_ratios.clear();
         self.strip_list.reset(0);
 
         let chapter_val = self.chapters[index].clone();
@@ -1088,16 +1116,31 @@ impl ChapterReader {
         }
 
         let content = match self.cache.update(cx, |c, _| c.get(&self.cache_key(ix))) {
-            Some(pic) => render_picture_el(&pic, col_w).into_any_element(),
-            None => div()
-                .w(px(col_w))
-                .h(px(col_w * 1.42))
-                .flex()
-                .items_center()
-                .justify_center()
-                .text_color(crate::rgb(CLR_MUTED))
-                .child(format!("Page {}", ix + 1))
-                .into_any_element(),
+            Some(pic) => {
+                let ratio: f32 = pic
+                    .iter()
+                    .map(|tile| {
+                        let s = tile.size(0);
+                        s.height.0 as f32 / s.width.0.max(1) as f32
+                    })
+                    .sum();
+                if ratio > 0.1 {
+                    self.page_ratios.insert(ix, ratio.clamp(0.25, 12.0));
+                }
+                render_picture_el(&pic, col_w).into_any_element()
+            }
+            None => {
+                let ratio = self.page_ratios.get(&ix).copied().unwrap_or(1.42);
+                div()
+                    .w(px(col_w))
+                    .h(px(col_w * ratio))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .text_color(crate::rgb(CLR_MUTED))
+                    .child(format!("Page {}", ix + 1))
+                    .into_any_element()
+            }
         };
         let (show_gaps, webtoon_zoom_out) = {
             let p = self.store.read(cx).prefs();
@@ -1725,8 +1768,6 @@ impl Render for ChapterReader {
             self.glide_delta -= step;
             if self.glide_delta.abs() < 0.5 {
                 self.glide_delta = 0.0;
-            } else {
-                window.request_animation_frame();
             }
         }
 
@@ -1786,7 +1827,7 @@ impl Render for ChapterReader {
                     |_, _, _| (),
                     move |bounds, _, window, _| {
                         let target = weak.clone();
-                        window.on_mouse_event(move |ev: &ScrollEvent, phase, _, cx| {
+                        window.on_mouse_event(move |ev: &ScrollWheelEvent, phase, _, cx| {
                             if phase == DispatchPhase::Capture
                                 && !ev.delta.precise()
                                 && bounds.contains(&ev.position)
@@ -1795,7 +1836,12 @@ impl Render for ChapterReader {
                                     .unwrap_or(false)
                             {
                                 cx.stop_propagation();
-                                let dy = -f32::from(ev.delta.pixel_delta(px(WHEEL_SCROLL_PX)).y);
+                                let step_px = target
+                                    .read_with(cx, |r, cx| {
+                                        r.store.read(cx).prefs().webtoon_scroll_speed.clamp(60, 180) as f32
+                                    })
+                                    .unwrap_or(WHEEL_SCROLL_PX);
+                                let dy = -f32::from(ev.delta.pixel_delta(px(step_px)).y);
                                 let _ = target.update(cx, |r, cx| r.add_glide(dy, cx));
                             }
                         });
@@ -2042,7 +2088,7 @@ fn dock_button(id: &'static str, content: AnyElement, active: bool) -> gpui::Sta
 }
 
 fn step_glide_scroll(remaining: f32, dt: f32) -> f32 {
-    remaining * (1.0 - (-dt.min(0.05) / 0.09).exp())
+    remaining * (1.0 - (-dt.min(0.05) / 0.065).exp())
 }
 
 fn scrubber_slot(t: f32, n: usize) -> usize {

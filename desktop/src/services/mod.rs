@@ -1,6 +1,8 @@
 pub mod discord_rpc;
+pub mod flights;
 pub mod fs_watcher;
 pub mod jvm_rpc;
+pub mod jvm_runtime;
 pub mod metadata_cache;
 pub mod os_keyring;
 pub mod release_checker;

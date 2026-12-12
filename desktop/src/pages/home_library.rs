@@ -1604,9 +1604,12 @@ impl LibraryView {
             .gap(u(16.0))
             .p(u(14.0))
             .rounded(u(crate::R_LG))
+            .border_1()
+            .border_color(crate::rgb(crate::CLR_RULE))
             .bg(crate::rgb(if has_unread { CLR_SURFACE } else { crate::CLR_BG }))
             .cursor_pointer()
-            .hover(|d| d.bg(crate::rgb(crate::CLR_HOVER)))
+            .hover(|d| d.bg(crate::rgb(crate::CLR_HOVER)).border_color(crate::rgb(crate::CLR_LINE)))
+            .active(|d| d.opacity(0.86))
             .when(!has_unread, |d| d.opacity(0.65))
             .child(
                 div()

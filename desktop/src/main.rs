@@ -143,8 +143,12 @@ impl gpui::AssetSource for EmbeddedAssets {
             .map(|(_, data)| Cow::Borrowed(*data)))
     }
 
-    fn list(&self, _prefix: &str) -> gpui::Result<Vec<SharedString>> {
-        Ok(Vec::new())
+    fn list(&self, prefix: &str) -> gpui::Result<Vec<SharedString>> {
+        Ok(ICON_ASSETS
+            .iter()
+            .filter(|(key, _)| key.starts_with(prefix))
+            .map(|(key, _)| SharedString::from(*key))
+            .collect())
     }
 }
 
@@ -1027,11 +1031,11 @@ impl Root {
                 .child(view)
                 .with_animation(
                     ("panel", self.panel_moves),
-                    Animation::new(std::time::Duration::from_millis(180))
-                        .with_easing(gpui::ease_out_quint()),
+                    modal_anim(),
                     move |d, t| {
                         let op = from_op + (to_op - from_op) * t;
-                        d.opacity(op)
+                        let offset = if panel_open { 12.0 * (1.0 - t) } else { 0.0 };
+                        d.pt(u(offset)).opacity(op)
                     },
                 )
         });
@@ -1086,7 +1090,7 @@ impl Root {
                             .with_animation(
                                 ("tab-enter", self.tab as usize),
                                 fast_anim(),
-                                |d, t| d.pt(u(14.0 * (1.0 - t))).opacity(0.35 + 0.65 * t),
+                                |d, t| d.pt(u(8.0 * (1.0 - t))).opacity(0.4 + 0.6 * t),
                             ),
                     )
                     .children(side_panel)

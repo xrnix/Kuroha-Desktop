@@ -134,66 +134,76 @@ pub async fn details(http: &HttpClient, cfg: &SourceConfig, url: &str) -> Result
 
 pub async fn chapters(http: &HttpClient, cfg: &SourceConfig, url: &str) -> Result<Vec<Chapter>> {
     let b = base(cfg);
-    let ep_url = format!(
-        "{}/episodes?page=1&sort=OLDEST&large=true&last_access=0",
-        url.trim_end_matches('/')
-    );
-    let json: Value = http.get_json(&ep_url, &tapas_headers(cfg), Some(b)).await?;
     let mut out = Vec::new();
-    if let Some(body_html) = json.pointer("/data/body").and_then(|v| v.as_str()) {
-        let doc = parse_html(body_html);
-        for li in select(&doc, "li.episode-list__item, li[data-id], li") {
-            let ep_id = li
-                .value()
-                .attr("data-id")
-                .map(|s| s.to_string())
-                .or_else(|| {
-                    li.select(&scraper::Selector::parse("a[href*='/episode/']").unwrap())
-                        .next()
-                        .and_then(|a| a.value().attr("href"))
-                        .and_then(|h| h.trim_end_matches('/').rsplit('/').next())
-                        .map(|s| s.to_string())
+    for page in 1u32..=50 {
+        let ep_url = format!(
+            "{}/episodes?page={page}&sort=OLDEST&large=true&last_access=0",
+            url.trim_end_matches('/')
+        );
+        let json: Value = http.get_json(&ep_url, &tapas_headers(cfg), Some(b)).await?;
+        let before = out.len();
+        if let Some(body_html) = json.pointer("/data/body").and_then(|v| v.as_str()) {
+            let doc = parse_html(body_html);
+            for li in select(&doc, "li.episode-list__item, li[data-id], li") {
+                let ep_id = li
+                    .value()
+                    .attr("data-id")
+                    .map(|s| s.to_string())
+                    .or_else(|| {
+                        li.select(&scraper::Selector::parse("a[href*='/episode/']").unwrap())
+                            .next()
+                            .and_then(|a| a.value().attr("href"))
+                            .and_then(|h| h.trim_end_matches('/').rsplit('/').next())
+                            .map(|s| s.to_string())
+                    });
+                let Some(id) = ep_id else { continue };
+                let locked = li
+                    .select(&scraper::Selector::parse(".ico--lock, .sp-ico-episode-lock, [data-locked='true']").unwrap())
+                    .next()
+                    .is_some();
+                if locked {
+                    continue;
+                }
+                let title = li
+                    .select(&scraper::Selector::parse(".title, .episode-title, a").unwrap())
+                    .next()
+                    .map(|t| t.text().collect::<String>().trim().to_string())
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or_else(|| format!("Episode {id}"));
+                let ch_url = format!("{b}/episode/{id}");
+                out.push(Chapter {
+                    id: ch_url.clone(),
+                    name: title,
+                    number: None,
+                    url: ch_url,
+                    date_upload: None,
                 });
-            let Some(id) = ep_id else { continue };
-            let locked = li
-                .select(&scraper::Selector::parse(".ico--lock, .sp-ico-episode-lock, [data-locked='true']").unwrap())
-                .next()
-                .is_some();
-            if locked {
-                continue;
             }
-            let title = li
-                .select(&scraper::Selector::parse(".title, .episode-title, a").unwrap())
-                .next()
-                .map(|t| t.text().collect::<String>().trim().to_string())
-                .filter(|s| !s.is_empty())
-                .unwrap_or_else(|| format!("Episode {id}"));
-            let ch_url = format!("{b}/episode/{id}");
-            out.push(Chapter {
-                id: ch_url.clone(),
-                name: title,
-                number: None,
-                url: ch_url,
-                date_upload: None,
-            });
+        } else if let Some(arr) = json.pointer("/data/episodes").and_then(|v| v.as_array()) {
+            for e in arr {
+                let free = e.get("free").and_then(|v| v.as_bool()).unwrap_or(false);
+                let unlocked = e.get("unlocked").and_then(|v| v.as_bool()).unwrap_or(false);
+                if !free && !unlocked {
+                    continue;
+                }
+                let Some(id) = e.get("id").and_then(|v| v.as_u64()) else { continue };
+                let Some(title) = e.get("title").and_then(|v| v.as_str()) else { continue };
+                let ch_url = format!("{b}/episode/{id}");
+                out.push(Chapter {
+                    id: ch_url.clone(),
+                    name: title.to_string(),
+                    number: e.get("scene").and_then(|v| v.as_f64()).map(|n| n as f32),
+                    url: ch_url,
+                    date_upload: None,
+                });
+            }
         }
-    } else if let Some(arr) = json.pointer("/data/episodes").and_then(|v| v.as_array()) {
-        for e in arr {
-            let free = e.get("free").and_then(|v| v.as_bool()).unwrap_or(false);
-            let unlocked = e.get("unlocked").and_then(|v| v.as_bool()).unwrap_or(false);
-            if !free && !unlocked {
-                continue;
-            }
-            let Some(id) = e.get("id").and_then(|v| v.as_u64()) else { continue };
-            let Some(title) = e.get("title").and_then(|v| v.as_str()) else { continue };
-            let ch_url = format!("{b}/episode/{id}");
-            out.push(Chapter {
-                id: ch_url.clone(),
-                name: title.to_string(),
-                number: e.get("scene").and_then(|v| v.as_f64()).map(|n| n as f32),
-                url: ch_url,
-                date_upload: None,
-            });
+        let has_next = json
+            .pointer("/data/pagination/has_next")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false);
+        if !has_next || out.len() == before {
+            break;
         }
     }
     if out.is_empty() {

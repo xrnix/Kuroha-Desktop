@@ -523,8 +523,8 @@ impl PreferencesView {
         let st_rail = self.store.clone();
         let rail_row = prefs_toggle_row(
             "pref-compact-rail",
-            "Compact navigation rail",
-            "Collapse the sidebar into icon-only navigation for more reading canvas.",
+            "Compact sidebar",
+            "Collapse the sidebar into icon-only navigation for a wider reading view.",
             compact_rail,
             false,
             false,
@@ -614,7 +614,7 @@ impl PreferencesView {
         let st_detect = self.store.clone();
         let detect_row = prefs_toggle_row(
             "pref-detect-mode",
-            "Autodetect reader mode",
+            "Auto-detect reader mode",
             "Automatically switch to Webtoon mode for long-strip manhwa and manhua.",
             cfg.detect_reader_mode,
             false,
@@ -630,8 +630,8 @@ impl PreferencesView {
         let st_gaps = self.store.clone();
         let gaps_row = prefs_toggle_row(
             "pref-webtoon-gaps",
-            "Gaps in webtoon mode",
-            "Insert spacing between pages in continuous vertical scroll.",
+            "Webtoon page gaps",
+            "Insert spacing between pages in Webtoon vertical scroll mode.",
             cfg.webtoon_gaps,
             false,
             false,
@@ -662,7 +662,7 @@ impl PreferencesView {
         let st_toast = self.store.clone();
         let toast_row = prefs_toggle_row(
             "pref-ch-toast",
-            "Show chapter change popup",
+            "Chapter change popup",
             "Briefly show the chapter title when transitioning between chapters.",
             cfg.chapter_change_toast,
             false,
@@ -807,6 +807,26 @@ impl PreferencesView {
             });
         });
 
+        let scroll_speed = cfg.webtoon_scroll_speed;
+        let speed_chips = [
+            (80u8, "Gentle"),
+            (100, "Standard"),
+            (140, "Fast"),
+        ]
+        .map(|(px_val, label)| {
+            let st = self.store.clone();
+            chip_button(("wt-speed", px_val as usize), label, scroll_speed == px_val).on_click(
+                move |_, _, cx| {
+                    st.update(cx, |s, cx| s.mutate_prefs(cx, |p| p.webtoon_scroll_speed = px_val));
+                },
+            )
+        });
+        let scroll_speed_row = setting_row(
+            "Webtoon scroll speed",
+            "Distance scrolled per wheel notch in Webtoon reader mode.".into(),
+            div().children(speed_chips),
+        );
+
         div()
             .child(section_card(
                 "Pages",
@@ -829,7 +849,11 @@ impl PreferencesView {
             ))
             .child(section_card(
                 "Controls & Screen",
-                vec![inv_row.into_any_element(), fs_row.into_any_element()],
+                vec![
+                    inv_row.into_any_element(),
+                    scroll_speed_row.into_any_element(),
+                    fs_row.into_any_element(),
+                ],
             ))
             .child(section_card("Performance", vec![preload_row.into_any_element()]))
             .into_any_element()
@@ -875,7 +899,7 @@ impl PreferencesView {
             };
 
         let location_row = setting_row(
-            "Manga save location",
+            "Downloads directory",
             format!("{dl_folder}. Existing downloaded chapters stay where they are."),
             div()
                 .child(
@@ -892,7 +916,7 @@ impl PreferencesView {
         .border_t_1();
 
         let format_row = setting_row(
-            "Preferred download format",
+            "Download format",
             "Folder of images for fast direct reads, or CBZ for a single portable archive per chapter.".into(),
             div()
                 .child(format_btn(
@@ -929,8 +953,8 @@ impl PreferencesView {
         let st_slow = self.store.clone();
         let slowdown_row = prefs_toggle_row(
             "pref-dl-slowdown",
-            "Download slowdown",
-            "Helps avoid blocking your IP address by pacing chapter page requests.",
+            "Throttle downloads",
+            "Pace chapter page requests to avoid IP rate limits or blocks.",
             dl_slowdown,
             false,
             false,
@@ -987,34 +1011,6 @@ impl PreferencesView {
             (p.nsfw, !p.discord_allow_nsfw, p.incognito_nsfw, p.incognito_mode)
         };
         let (lib_cnt, read_cnt, hist_cnt, shelf_cnt) = self.store.read(cx).reading_stats();
-        let toggle_nsfw = |id: &'static str,
-                           title: &'static str,
-                           note: &'static str,
-                           on: bool,
-                           locked: bool,
-                           nested: bool,
-                           top_div: bool,
-                           flip: fn(&mut NsfwFilter)| {
-            let store = self.store.clone();
-            let row = prefs_toggle_row(id, title, note, on, locked, nested, top_div);
-            if locked {
-                row
-            } else {
-                row.on_click(move |_, _, cx| {
-                    store.update(cx, |s, cx| s.mutate_prefs(cx, |p| flip(&mut p.nsfw)));
-                })
-            }
-        };
-
-        let area_toggles: [(&'static str, &'static str, &'static str, ContentArea, fn(&mut NsfwFilter)); 6] = [
-            ("nsfw-home", "Home & Library", "Saved titles and reading library", ContentArea::LibraryView, |n| n.library = !n.library),
-            ("nsfw-feed", "Feed", "New chapter updates", ContentArea::Updates, |n| n.updates = !n.updates),
-            ("nsfw-explore", "Explore", "Catalog recommendations and charts", ContentArea::Explore, |n| n.explore = !n.explore),
-            ("nsfw-history", "Reading history", "Recent reading strips on Home", ContentArea::ReadingLog, |n| n.history = !n.history),
-            ("nsfw-sources", "Sources", "Sidebar, Browse, search, and palette", ContentArea::Sources, |n| n.sources = !n.sources),
-            ("nsfw-extensions", "Installed extensions", "Hide 18+ extensions from the hub", ContentArea::Extensions, |n| n.extensions = !n.extensions),
-        ];
-
         let st_incog_all = self.store.clone();
         let incognito_all_row = prefs_toggle_row(
             "global-incognito",
@@ -1094,45 +1090,26 @@ impl PreferencesView {
             });
         });
 
+        let st_nsfw = self.store.clone();
+        let nsfw_all_row = prefs_toggle_row(
+            "nsfw-all",
+            "Disable NSFW",
+            "Hide all 18+ sources and adult titles across the app.",
+            nsfw.all,
+            false,
+            false,
+            false,
+        )
+        .on_click(move |_, _, cx| {
+            st_nsfw.update(cx, |s, cx| s.mutate_prefs(cx, |p| p.nsfw.all = !p.nsfw.all));
+        });
+
         let nsfw_block = div()
             .w_full()
             .flex()
             .flex_col()
-            .child(toggle_nsfw(
-                "nsfw-all",
-                "Disable NSFW",
-                "Hide all 18+ sources and adult titles across every section below.",
-                nsfw.all,
-                false,
-                false,
-                false,
-                |n| n.all = !n.all,
-            ))
+            .child(nsfw_all_row)
             .child(incognito_row)
-            .child(
-                div()
-                    .mt(u(6.0))
-                    .mb(u(6.0))
-                    .ml(u(10.0))
-                    .pl(u(16.0))
-                    .border_l_1()
-                    .border_color(crate::rgb(CLR_RULE))
-                    .flex()
-                    .flex_col()
-                    .children(area_toggles.into_iter().enumerate().map(|(i, (id, title, note, area, flip))| {
-                        toggle_nsfw(id, title, note, nsfw.get(area), nsfw.all, true, i > 0, flip)
-                    })),
-            )
-            .child(toggle_nsfw(
-                "nsfw-mixed",
-                "Filter mixed-content sources",
-                "Multi-source bundles mixing 18+ and general feeds (e.g. MangaDex) are filtered together.",
-                nsfw.mixed,
-                false,
-                false,
-                true,
-                |n| n.mixed = !n.mixed,
-            ))
             .child(discord_nsfw_row);
 
         let nsfw_note = div()

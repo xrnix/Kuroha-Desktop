@@ -1,15 +1,15 @@
 [package]
 name = "kuroha-reader"
-version = "0.8.2"
+version = "0.8.3"
 edition = "2024"
 
 [dependencies]
 kuroha-media = { path = "../crates/kuroha-media" }
 kuroha-sources = { path = "../crates/kuroha-sources" }
-tokio = { version = "1.43", features = ["rt-multi-thread"] }
-gpui = { git = "https://github.com/Chelys-Bit-Perfect-Player/gpui", rev = "df270126f81f3a1ead91d27591aee61621a7cd5a" }
+tokio = { version = "1.43", features = ["rt-multi-thread", "sync"] }
+gpui = { git = "https://github.com/xrnix/kuroha-gpui", rev = "1f9a66f5255c813b5c374c89a5e86fb63354222d" }
 # Without font-kit, GPUI on macOS uses a text system that draws nothing.
-gpui_platform = { git = "https://github.com/Chelys-Bit-Perfect-Player/gpui", rev = "df270126f81f3a1ead91d27591aee61621a7cd5a", features = ["font-kit", "wayland", "x11"] }
+gpui_platform = { git = "https://github.com/xrnix/kuroha-gpui", rev = "1f9a66f5255c813b5c374c89a5e86fb63354222d", features = ["font-kit", "wayland", "x11"] }
 wry = "0.57"
 futures = "0.3"
 async-lock = "3"
@@ -20,6 +20,7 @@ ureq = "3"
 getrandom = "0.3"
 # SyncYomi bodies are gzipped.
 flate2 = "1"
+sha2 = "0.10"
 # Same version GPUI uses, for decoding covers off the main thread.
 image = { version = "0.25", default-features = false, features = ["bmp", "gif", "jpeg", "png", "webp"] }
 jxl-oxide = { version = "0.12", features = ["image"] }

@@ -33,6 +33,7 @@ pub mod mangamillion;
 pub mod mangapill;
 pub mod mangaplus;
 pub mod mangapluscreators;
+pub mod mangaswat;
 pub mod mangathemesia;
 pub mod mangatown;
 pub mod manhwa18net;
@@ -46,6 +47,7 @@ pub mod plumics;
 pub mod pornpics;
 pub mod rawspa;
 pub mod rokuhentai;
+pub mod servers;
 pub mod sexkomix2;
 pub mod simplyhentai;
 pub mod sinmh;
@@ -134,6 +136,9 @@ pub async fn popular(http: &HttpClient, cfg: &SourceConfig, page: u32) -> Result
         CmsEngine::Mangatown => mangatown::popular(http, cfg, page).await,
         CmsEngine::Tapas => tapas::popular(http, cfg, page).await,
         CmsEngine::Comix => comix::popular(http, cfg, page).await,
+        CmsEngine::MangaSwat => mangaswat::popular(http, cfg, page).await,
+        CmsEngine::Komga => servers::popular(http, cfg, page, false).await,
+        CmsEngine::Kavita => servers::popular(http, cfg, page, true).await,
         other => html_cms::popular(http, cfg, other, page).await,
     }
 }
@@ -204,6 +209,9 @@ pub async fn search(
         CmsEngine::Mangatown => mangatown::search(http, cfg, query, page).await,
         CmsEngine::Tapas => tapas::search(http, cfg, query, page).await,
         CmsEngine::Comix => comix::search(http, cfg, query, page, filters).await,
+        CmsEngine::MangaSwat => mangaswat::search(http, cfg, query, page, filters).await,
+        CmsEngine::Komga => servers::search(http, cfg, query, page, filters, false).await,
+        CmsEngine::Kavita => servers::search(http, cfg, query, page, filters, true).await,
         other => html_cms::search(http, cfg, other, query, page).await,
     }
 }
@@ -274,6 +282,9 @@ pub async fn details(http: &HttpClient, cfg: &SourceConfig, url: &str) -> Result
         CmsEngine::Mangatown => mangatown::details(http, cfg, url).await,
         CmsEngine::Tapas => tapas::details(http, cfg, url).await,
         CmsEngine::Comix => comix::details(http, cfg, url).await,
+        CmsEngine::MangaSwat => mangaswat::details(http, cfg, url).await,
+        CmsEngine::Komga => servers::details(http, cfg, url, false).await,
+        CmsEngine::Kavita => servers::details(http, cfg, url, true).await,
         other => html_cms::details(http, cfg, other, url).await,
     }
 }
@@ -344,6 +355,9 @@ pub async fn chapters(http: &HttpClient, cfg: &SourceConfig, url: &str) -> Resul
         CmsEngine::Mangatown => mangatown::chapters(http, cfg, url).await,
         CmsEngine::Tapas => tapas::chapters(http, cfg, url).await,
         CmsEngine::Comix => comix::chapters(http, cfg, url).await,
+        CmsEngine::MangaSwat => mangaswat::chapters(http, cfg, url).await,
+        CmsEngine::Komga => servers::chapters(http, cfg, url, false).await,
+        CmsEngine::Kavita => servers::chapters(http, cfg, url, true).await,
         other => html_cms::chapters(http, cfg, other, url).await,
     }
 }
@@ -414,6 +428,9 @@ pub async fn pages(http: &HttpClient, cfg: &SourceConfig, url: &str) -> Result<V
         CmsEngine::Mangatown => mangatown::pages(http, cfg, url).await,
         CmsEngine::Tapas => tapas::pages(http, cfg, url).await,
         CmsEngine::Comix => comix::pages(http, cfg, url).await,
+        CmsEngine::MangaSwat => mangaswat::pages(http, cfg, url).await,
+        CmsEngine::Komga => servers::pages(http, cfg, url, false).await,
+        CmsEngine::Kavita => servers::pages(http, cfg, url, true).await,
         other => html_cms::pages(http, cfg, other, url).await,
     }
 }

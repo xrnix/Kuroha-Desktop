@@ -79,6 +79,31 @@ fn themed(hex: u32) -> u32 {
 /// Theme-aware replacement for gpui::rgb.
 pub fn rgb(hex: u32) -> gpui::Rgba { gpui::rgb(themed(hex)) }
 
+/// Convert a themed 24-bit RGB hex + alpha into `gpui::Hsla` (`palette::Hsla`).
+pub fn hsla(hex: u32, alpha: f32) -> gpui::Hsla {
+    let c = themed(hex);
+    let r = ((c >> 16) & 0xff) as f32 / 255.0;
+    let g = ((c >> 8) & 0xff) as f32 / 255.0;
+    let b = (c & 0xff) as f32 / 255.0;
+    let max = r.max(g).max(b);
+    let min = r.min(g).min(b);
+    let l = (max + min) * 0.5;
+    let d = max - min;
+    if d <= f32::EPSILON {
+        return gpui::hsla(0.0, 0.0, l, alpha);
+    }
+    let s = if l > 0.5 { d / (2.0 - max - min) } else { d / (max + min) };
+    let mut h = if (max - r).abs() <= f32::EPSILON {
+        (g - b) / d + if g < b { 6.0 } else { 0.0 }
+    } else if (max - g).abs() <= f32::EPSILON {
+        (b - r) / d + 2.0
+    } else {
+        (r - g) / d + 4.0
+    };
+    h /= 6.0;
+    gpui::hsla(h, s, l, alpha)
+}
+
 /// Theme-aware replacement for gpui::rgba (alpha is the low byte).
 pub fn rgba(hex: u32) -> gpui::Rgba {
     let alpha = hex & 0xFF;
@@ -296,13 +321,16 @@ pub fn pill(id: &'static str, label: impl Into<SharedString>, primary: bool) -> 
         d.bg(rgb(CLR_ACCENT))
             .text_color(rgb(ON_ACCENT))
             .font_weight(FontWeight::SEMIBOLD)
+            .shadow_sm()
             .hover(|s| s.bg(rgb(CLR_ACCENT_FG)))
+            .active(|s| s.opacity(0.84))
     } else {
         d.bg(rgb(CLR_SURFACE))
             .border_1()
             .border_color(rgb(CLR_LINE))
             .text_color(rgb(CLR_BODY))
             .hover(|s| s.bg(rgb(CLR_HOVER)).border_color(rgb(CLR_MUTED)).text_color(rgb(CLR_TEXT)))
+            .active(|s| s.opacity(0.84))
     }
 }
 
@@ -487,14 +515,23 @@ mod tests {
 }
 }
 
+/// Strong exponential ease-out (`--ease-out` craft curve: instant response, crisp settle).
+pub fn ease_out_expo(t: f32) -> f32 {
+    if t >= 1.0 {
+        1.0
+    } else {
+        1.0 - 2.0f32.powf(-10.0 * t.max(0.0))
+    }
+}
+
 pub fn fast_anim() -> gpui::Animation {
-    gpui::Animation::new(std::time::Duration::from_millis(320)).with_easing(gpui::ease_out_quint())
+    gpui::Animation::new(std::time::Duration::from_millis(200)).with_easing(ease_out_expo)
 }
 
 pub fn modal_anim() -> gpui::Animation {
-    gpui::Animation::new(std::time::Duration::from_millis(380)).with_easing(gpui::ease_out_quint())
+    gpui::Animation::new(std::time::Duration::from_millis(260)).with_easing(ease_out_expo)
 }
 
 pub fn toggle_anim() -> gpui::Animation {
-    gpui::Animation::new(std::time::Duration::from_millis(280)).with_easing(gpui::ease_out_quint())
+    gpui::Animation::new(std::time::Duration::from_millis(180)).with_easing(ease_out_expo)
 }

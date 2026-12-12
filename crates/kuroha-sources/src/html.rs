@@ -167,12 +167,30 @@ pub fn extract_image_attr(el: ElementRef<'_>, attrs: &[String], base_url: &str) 
             }
         }
     }
-    // Fallback to srcset first URL
+    // Fallback to highest-resolution srcset / data-srcset candidate
     if let Some(srcset) = el.value().attr("srcset").or_else(|| el.value().attr("data-srcset")) {
-        if let Some(first) = srcset.split(',').next().and_then(|s| s.split_whitespace().next()) {
-            if let Some(resolved) = resolve_url(base_url, first.trim()) {
-                return Some(resolved);
-            }
+        let best = srcset
+            .split(',')
+            .filter_map(|token| {
+                let mut parts = token.trim().split_whitespace();
+                let raw_url = parts.next()?.trim();
+                if raw_url.is_empty()
+                    || raw_url.starts_with("data:image/")
+                    || raw_url.starts_with("about:")
+                {
+                    return None;
+                }
+                let score = parts
+                    .next()
+                    .and_then(|s| s.trim_end_matches(['w', 'x']).parse::<f32>().ok())
+                    .unwrap_or(1.0);
+                let resolved = resolve_url(base_url, raw_url)?;
+                Some((resolved, score))
+            })
+            .max_by(|a, b| a.1.partial_cmp(&b.1).unwrap_or(std::cmp::Ordering::Equal))
+            .map(|(u, _)| u);
+        if best.is_some() {
+            return best;
         }
     }
     // Fallback to CSS inline style background-image: url(...) (used by FmReader div.img-in-ratio, etc.)
@@ -288,6 +306,22 @@ fn is_image_path(url: &str) -> bool {
 }
 
 /// Reject assets that are UI chrome, icons, flags, or placeholders rather than manga covers.
+/// Upgrade WordPress/CDN thumbnail URLs (e.g. `-150x200.jpg`, `?resize=`, `?w=`) to full-res covers.
+pub fn normalize_cover_url(raw: &str) -> String {
+    static THUMB_SIZE_RE: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
+    let re = THUMB_SIZE_RE.get_or_init(|| {
+        regex::Regex::new(r"-\d{2,4}x\d{2,4}(\.[a-zA-Z0-9]+)(?:\?.*)?$").expect("valid thumb regex")
+    });
+    let mut s = re.replace(raw.trim(), "$1").into_owned();
+    for param in ["?resize=", "?w=", "?fit=", "?zoom="] {
+        if let Some(pos) = s.find(param) {
+            s.truncate(pos);
+            break;
+        }
+    }
+    s
+}
+
 pub fn is_junk_cover_image(url: &str) -> bool {
     let lower = url.to_ascii_lowercase();
     let path = lower.split('?').next().unwrap_or(&lower);
@@ -578,10 +612,13 @@ pub fn collect_manga_cards(
         let lower = url.to_ascii_lowercase();
         let series_hint = lower.contains("/manga/")
             || lower.contains("/comic/")
+            || lower.contains("/comics/")
             || lower.contains("/series/")
             || lower.contains("/manhwa/")
+            || lower.contains("/manhua/")
             || lower.contains("/webtoon/")
             || lower.contains("/komik/")
+            || lower.contains("/truyen/")
             || lower.contains("/title/")
             || lower.contains("/title-detail/")
             || lower.contains("/book/")
@@ -590,6 +627,16 @@ pub fn collect_manga_cards(
             || lower.contains("/catalog/")
             || lower.contains("/g/")
             || lower.contains("/gallery/")
+            || lower.contains("/doujin")
+            || lower.contains("/hentai/")
+            || lower.contains("/album")
+            || lower.contains("/read/")
+            || lower.contains("/view/")
+            || lower.contains("/detail/")
+            || lower.contains("/work/")
+            || lower.contains("/works/")
+            || lower.contains("/toon/")
+            || lower.contains("/obra/")
             || lower.contains("/reader/")
             || lower.contains("/manga-")
             || lower.contains("/comic-")
@@ -632,6 +679,7 @@ pub fn collect_manga_cards(
                 .find_map(|img| {
                     extract_image_attr(img, &default_attrs, base_url)
                         .filter(|u| !is_junk_cover_image(u))
+                        .map(|u| normalize_cover_url(&u))
                 })
                 .or_else(|| {
                     select_in(el, "source[srcset], source[data-srcset]")
@@ -704,6 +752,91 @@ pub fn collect_manga_cards(
         seen.insert(url.clone(), out.len());
         out.push((url, title, cover));
     }
+    if out.is_empty() {
+        let base_host = url::Url::parse(base_url)
+            .ok()
+            .and_then(|u| u.host_str().map(|s| s.to_ascii_lowercase()));
+        for a in select(doc, "a[href]") {
+            let Some(href) = a.value().attr("href") else {
+                continue;
+            };
+            let Some(url) = resolve_url(base_url, href) else {
+                continue;
+            };
+            if url == page_url {
+                continue;
+            }
+            let Ok(parsed) = url::Url::parse(&url) else {
+                continue;
+            };
+            if base_host.as_deref() != parsed.host_str().map(|s| s.to_ascii_lowercase()).as_deref() {
+                continue;
+            }
+            let path = parsed.path().trim_matches('/');
+            if path.is_empty() || path.contains('.') && is_image_path(path) {
+                continue;
+            }
+            let lower = url.to_ascii_lowercase();
+            if lower.contains("chapter")
+                || lower.contains("episode")
+                || looks_like_chapter_url(&url)
+                || lower.contains("/genre")
+                || lower.contains("/tag")
+                || lower.contains("/category")
+                || lower.contains("/author")
+                || lower.contains("/artist")
+                || lower.contains("/page/")
+                || lower.contains("/login")
+                || lower.contains("/register")
+                || lower.contains("/search")
+                || lower.contains("/about")
+                || lower.contains("/privacy")
+                || lower.contains("/terms")
+                || lower.contains("/contact")
+                || lower.contains("/dmca")
+                || lower.contains("/discord")
+            {
+                continue;
+            }
+            let cover = select_in(a, "img")
+                .into_iter()
+                .filter(|img| !tiny_img(*img))
+                .find_map(|img| {
+                    extract_image_attr(img, &default_attrs, base_url)
+                        .filter(|u| !is_junk_cover_image(u))
+                        .map(|u| normalize_cover_url(&u))
+                });
+            let Some(cover_url) = cover else {
+                continue;
+            };
+            if let Some(&idx) = seen.get(&url) {
+                if out[idx].2.is_none() {
+                    out[idx].2 = Some(cover_url);
+                }
+                continue;
+            }
+            let attr_title = a.value().attr("title").map(clean_text).filter(|s| s.len() >= 2 && !is_badge_text(s));
+            let img_alt = select_in(a, "img[alt]")
+                .into_iter()
+                .next()
+                .and_then(|img| img.value().attr("alt"))
+                .map(clean_text)
+                .filter(|s| s.len() >= 2 && !is_badge_text(s));
+            let text = clean_text(&a.text().collect::<Vec<_>>().join(" "));
+            let text_ok = (text.len() >= 2 && !is_badge_text(&text)).then_some(text);
+            let Some(title) = attr_title.or(img_alt).or(text_ok) else {
+                continue;
+            };
+            if title.len() < 2 || is_badge_text(&title) || chapter_hint_re().is_match(&title) {
+                continue;
+            }
+            if out.len() >= 30 {
+                break;
+            }
+            seen.insert(url.clone(), out.len());
+            out.push((url, title, Some(cover_url)));
+        }
+    }
     out
 }
 
@@ -737,7 +870,7 @@ pub fn first_content_image(doc: &Html, base_url: &str, image_attrs: &[String]) -
         if is_junk_cover_image(&url) {
             continue;
         }
-        return Some(url);
+        return Some(normalize_cover_url(&url));
     }
     None
 }
@@ -774,7 +907,7 @@ pub fn meta_image(doc: &Html, base_url: &str) -> Option<String> {
             .and_then(|raw| resolve_url(base_url, raw))
             .filter(|u| !is_junk_cover_image(u))
         {
-            return Some(content);
+            return Some(normalize_cover_url(&content));
         }
     }
     None

@@ -283,15 +283,29 @@ fn open_system_browser(url: &str) {
         .spawn();
 }
 
+include!(concat!(env!("OUT_DIR"), "/gdrive_secrets.rs"));
+
+fn deobfuscate(enc: &[u8], key: &[u8]) -> String {
+    let mut out = Vec::with_capacity(enc.len());
+    for (i, &b) in enc.iter().enumerate() {
+        let mask = key[i % key.len()] ^ ((i as u8).wrapping_mul(0x9E)).wrapping_add(0x5A);
+        out.push(b.rotate_right(3) ^ mask);
+    }
+    String::from_utf8(out).unwrap_or_default()
+}
+
 pub fn resolve_client_id(pref_val: &str) -> String {
     let trimmed = pref_val.trim();
     if !trimmed.is_empty() {
         return trimmed.to_string();
     }
-    std::env::var("KUROHA_GOOGLE_CLIENT_ID")
-        .unwrap_or_default()
-        .trim()
-        .to_string()
+    if let Ok(v) = std::env::var("KUROHA_GOOGLE_CLIENT_ID") {
+        let t = v.trim();
+        if !t.is_empty() {
+            return t.to_string();
+        }
+    }
+    deobfuscate(GDRIVE_CID_ENC, GDRIVE_CID_KEY)
 }
 
 pub fn resolve_client_secret(pref_val: &str) -> String {
@@ -299,10 +313,13 @@ pub fn resolve_client_secret(pref_val: &str) -> String {
     if !trimmed.is_empty() {
         return trimmed.to_string();
     }
-    std::env::var("KUROHA_GOOGLE_CLIENT_SECRET")
-        .unwrap_or_default()
-        .trim()
-        .to_string()
+    if let Ok(v) = std::env::var("KUROHA_GOOGLE_CLIENT_SECRET") {
+        let t = v.trim();
+        if !t.is_empty() {
+            return t.to_string();
+        }
+    }
+    deobfuscate(GDRIVE_CSEC_ENC, GDRIVE_CSEC_KEY)
 }
 
 fn token_fallback_path(data_dir: &std::path::Path) -> PathBuf {

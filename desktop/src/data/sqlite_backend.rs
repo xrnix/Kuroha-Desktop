@@ -181,6 +181,7 @@ fn snapshot_settings(doc: &Data) -> SettingsSnapshot {
         }.into())),
         ("reader_dim_percent", Sql::Integer(p.reader_dim_percent as i64)),
         ("webtoon_zoom_out", Sql::Integer(p.webtoon_zoom_out as i64)),
+        ("webtoon_scroll_speed", Sql::Integer(p.webtoon_scroll_speed as i64)),
         ("gdrive.client_id", Sql::Text(p.gdrive_client_id.clone())),
         ("gdrive.client_secret", Sql::Text(p.gdrive_client_secret.clone())),
         ("gdrive.email", Sql::Text(p.gdrive_email.clone())),
@@ -304,6 +305,7 @@ fn hydrate_settings(
     };
     p.reader_dim_percent = get_i64("reader_dim_percent", p.reader_dim_percent as i64).clamp(0, 70) as u8;
     p.webtoon_zoom_out = get_i64("webtoon_zoom_out", p.webtoon_zoom_out as i64).clamp(0, 40) as u8;
+    p.webtoon_scroll_speed = get_i64("webtoon_scroll_speed", p.webtoon_scroll_speed as i64).clamp(60, 180) as u8;
     p.gdrive_client_id = get_str("gdrive.client_id", &p.gdrive_client_id);
     p.gdrive_client_secret = get_str("gdrive.client_secret", &p.gdrive_client_secret);
     p.gdrive_email = get_str("gdrive.email", &p.gdrive_email);

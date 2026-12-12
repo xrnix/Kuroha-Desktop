@@ -3,11 +3,12 @@
 
 use crate::host::BridgeError;
 use kuroha_sources::error::SourceError;
+use kuroha_sources::http::BrowserFetcher;
 use kuroha_sources::model::{Chapter, Manga, Page, ParserTier, SearchFilters, SignedIndex, SourceConfig};
 use kuroha_sources::{ConfiguredSource, MangaSource, SourceRegistry};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, RwLock};
@@ -165,6 +166,12 @@ pub struct BrandPrefs {
     pub custom_base_url: String,
 }
 
+static GLOBAL_BROWSER_FETCHER: OnceLock<Arc<dyn BrowserFetcher>> = OnceLock::new();
+
+pub fn register_global_browser_fetcher(fetcher: Arc<dyn BrowserFetcher>) {
+    let _ = GLOBAL_BROWSER_FETCHER.set(fetcher);
+}
+
 pub struct RustSourceEngine {
     rt: Arc<tokio::runtime::Runtime>,
     registry: RwLock<Option<Arc<SourceRegistry>>>,
@@ -173,6 +180,7 @@ pub struct RustSourceEngine {
     brand_prefs: RwLock<HashMap<String, BrandPrefs>>,
     domain_uas: Mutex<HashMap<String, String>>,
     domain_cookies: Mutex<HashMap<String, (String, String)>>,
+    browser_only_hosts: Mutex<HashSet<String>>,
     cache_dir: PathBuf,
     tmp_seq: AtomicU64,
 }
@@ -240,9 +248,44 @@ impl RustSourceEngine {
             brand_prefs: RwLock::new(prefs),
             domain_uas: Mutex::new(HashMap::new()),
             domain_cookies: Mutex::new(HashMap::new()),
+            browser_only_hosts: Mutex::new(HashSet::new()),
             cache_dir,
             tmp_seq: AtomicU64::new(1),
         }
+    }
+
+    pub fn set_browser_fetcher(&self, fetcher: Arc<dyn BrowserFetcher>) {
+        register_global_browser_fetcher(fetcher.clone());
+        if let Some(reg) = self.registry.read().unwrap_or_else(|e| e.into_inner()).as_ref() {
+            reg.http_client().set_browser_fetcher(fetcher);
+        }
+    }
+
+    pub fn mark_browser_only(&self, url: &str) {
+        if let Some(host) = extract_host(url) {
+            self.browser_only_hosts
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .insert(host);
+        }
+        if let Some(reg) = self.registry.read().unwrap_or_else(|e| e.into_inner()).as_ref() {
+            reg.http_client().mark_browser_only(url);
+        }
+    }
+
+    pub fn user_agent_for_url(&self, url: &str) -> String {
+        if let Some(host) = extract_host(url) {
+            if let Some(ua) = self
+                .domain_uas
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .get(&host)
+                .cloned()
+            {
+                return ua;
+            }
+        }
+        DEFAULT_BROWSER_UA.to_string()
     }
 
     fn index_cache_path(&self) -> PathBuf {
@@ -253,6 +296,7 @@ impl RustSourceEngine {
         *self.registry.write().unwrap_or_else(|e| e.into_inner()) = None;
         self.brands.write().unwrap_or_else(|e| e.into_inner()).clear();
         self.brand_index.write().unwrap_or_else(|e| e.into_inner()).clear();
+        crate::reclaim_memory();
     }
 
     pub fn load_from_cache(&self) -> Result<Vec<BrandGroup>, String> {
@@ -276,7 +320,17 @@ impl RustSourceEngine {
             serde_json::from_str(raw).map_err(|e| format!("invalid signed index JSON: {e}"))?;
         let reg = SourceRegistry::from_signed_index(&signed, PINNED_PUBLIC_KEY_B64, 25)
             .map_err(|e| format!("Ed25519 verification failed: {e}"))?;
-        // Re-hydrate any previously solved Cloudflare clearances into the new HttpClient.
+        drop(signed);
+        // Re-hydrate any previously solved Cloudflare clearances & browser-only hosts into the new HttpClient.
+        if let Some(fetcher) = GLOBAL_BROWSER_FETCHER.get() {
+            reg.http_client().set_browser_fetcher(fetcher.clone());
+        }
+        {
+            let bo_hosts = self.browser_only_hosts.lock().unwrap_or_else(|e| e.into_inner());
+            for host in bo_hosts.iter() {
+                reg.http_client().mark_browser_only(host);
+            }
+        }
         {
             let cookies = self.domain_cookies.lock().unwrap_or_else(|e| e.into_inner());
             let uas = self.domain_uas.lock().unwrap_or_else(|e| e.into_inner());
@@ -297,6 +351,7 @@ impl RustSourceEngine {
         *self.registry.write().unwrap_or_else(|e| e.into_inner()) = Some(Arc::new(reg));
         *self.brands.write().unwrap_or_else(|e| e.into_inner()) = grouped.clone();
         *self.brand_index.write().unwrap_or_else(|e| e.into_inner()) = index;
+        crate::reclaim_memory();
         Ok(grouped)
     }
 
@@ -788,22 +843,34 @@ async fn dispatch_op(
                     headers: HashMap::new(),
                 }
             };
-            let img = src
-                .fetch_image(&page)
-                .await
-                .map_err(|e| map_err(e, &page.image_url))?;
-            let ext = match img.format {
-                kuroha_sources::model::ImageFormat::Jpeg => "jpg",
-                kuroha_sources::model::ImageFormat::Png => "png",
-                kuroha_sources::model::ImageFormat::WebP => "webp",
-                kuroha_sources::model::ImageFormat::Gif => "gif",
-                kuroha_sources::model::ImageFormat::Avif => "avif",
+            let flight_key = format!("{}::{}", src.config().id, page.image_url);
+            static IMAGE_FLIGHTS: std::sync::LazyLock<
+                crate::services::flights::Flights<Result<Value, BridgeError>>,
+            > = std::sync::LazyLock::new(crate::services::flights::Flights::new);
+            let flight = match IMAGE_FLIGHTS.claim(flight_key).await {
+                Ok(f) => f,
+                Err(cached) => return cached,
             };
-            let _ = std::fs::create_dir_all(&tmp_dir);
-            let file_path = tmp_dir.join(format!("img-{}-{seq}.{ext}", std::process::id()));
-            std::fs::write(&file_path, &img.bytes)
-                .map_err(|e| BridgeError::Failed(format!("write temp image failed: {e}")))?;
-            Ok(Value::String(file_path.to_string_lossy().into_owned()))
+            let outcome: Result<Value, BridgeError> = (|| async {
+                let img = src
+                    .fetch_image(&page)
+                    .await
+                    .map_err(|e| map_err(e, &page.image_url))?;
+                let ext = match img.format {
+                    kuroha_sources::model::ImageFormat::Jpeg => "jpg",
+                    kuroha_sources::model::ImageFormat::Png => "png",
+                    kuroha_sources::model::ImageFormat::WebP => "webp",
+                    kuroha_sources::model::ImageFormat::Gif => "gif",
+                    kuroha_sources::model::ImageFormat::Avif => "avif",
+                };
+                let _ = std::fs::create_dir_all(&tmp_dir);
+                let file_path = tmp_dir.join(format!("img-{}-{seq}.{ext}", std::process::id()));
+                std::fs::write(&file_path, &img.bytes)
+                    .map_err(|e| BridgeError::Failed(format!("write temp image failed: {e}")))?;
+                Ok(Value::String(file_path.to_string_lossy().into_owned()))
+            })()
+            .await;
+            flight.finish(outcome)
         }
         other => Err(BridgeError::Failed(format!("unsupported rust source op: {other}"))),
     }
