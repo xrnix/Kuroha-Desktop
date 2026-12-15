@@ -401,13 +401,29 @@ impl LibraryView {
                 .iter()
                 .enumerate()
                 .filter(|(_, s)| !store.entry_skips_feed_updates(s))
-                .flat_map(|(si, s)| {
+                .filter_map(|(si, s)| {
+                    // Only list new chapters released *after* the user added or started reading this series.
+                    let read_at = s.progress.as_ref().map(|p| p.at).unwrap_or(0);
+                    let started_at = match (s.added_at, read_at) {
+                        (a, p) if a > 0 && p > 0 => a.min(p),
+                        (a, _) if a > 0 => a,
+                        (_, p) if p > 0 => p,
+                        _ => return None,
+                    };
+                    Some((si, s, started_at))
+                })
+                .flat_map(|(si, s, started_at)| {
                     s.chapters
                         .iter()
                         .take(FEED_LIMIT)
                         .enumerate()
                         .filter_map(move |(ci, ch)| {
-                            Some((si, ci, ch["dateUpload"].as_i64().filter(|d| *d > 0)?))
+                            let raw = ch["dateUpload"].as_i64().filter(|d| *d > 0)?;
+                            let ts_ms = if raw < 10_000_000_000 { raw * 1000 } else { raw };
+                            if ts_ms <= started_at {
+                                return None;
+                            }
+                            Some((si, ci, ts_ms))
                         })
                 })
                 .collect();
@@ -816,13 +832,27 @@ impl LibraryView {
     fn render_page_header(&self, cx: &Context<Self>) -> AnyElement {
         if self.updates_page {
             let subtitle = match self.sync_progress {
-                Some((done, total)) => format!("Checking {done}/{total}"),
-                None => format!("{} new in your library", self.fresh_count),
+                Some((done, total)) => format!("Checking {done}/{total}…"),
+                None if self.fresh_count > 0 => format!("{} new chapters since you started reading", self.fresh_count),
+                None => "All caught up · only new releases appear here".to_string(),
             };
+            let is_syncing = self.sync_progress.is_some();
+            let trailing = vec![
+                crate::catalog::chip_button(
+                    "feed-sync",
+                    if is_syncing { "Checking…" } else { "Check Updates" },
+                    false,
+                )
+                .when(is_syncing, |d| d.opacity(0.55))
+                .when(!is_syncing, |d| {
+                    d.on_click(cx.listener(|view, _, _, cx| view.run_update_sweep(cx)))
+                })
+                .into_any_element(),
+            ];
             return div()
                 .px(u(EDGE_PAD))
                 .pt(u(crate::PAGE_TOP))
-                .child(crate::screen_banner("Feed", subtitle, vec![]))
+                .child(crate::screen_banner("Feed", subtitle, trailing))
                 .into_any_element();
         }
         let store = self.store.read(cx);
@@ -1606,11 +1636,11 @@ impl LibraryView {
             .rounded(u(crate::R_LG))
             .border_1()
             .border_color(crate::rgb(crate::CLR_RULE))
-            .bg(crate::rgb(if has_unread { CLR_SURFACE } else { crate::CLR_BG }))
+            .bg(crate::rgb(CLR_SURFACE))
             .cursor_pointer()
             .hover(|d| d.bg(crate::rgb(crate::CLR_HOVER)).border_color(crate::rgb(crate::CLR_LINE)))
             .active(|d| d.opacity(0.86))
-            .when(!has_unread, |d| d.opacity(0.65))
+            .when(!has_unread, |d| d.opacity(0.62))
             .child(
                 div()
                     .flex_none()

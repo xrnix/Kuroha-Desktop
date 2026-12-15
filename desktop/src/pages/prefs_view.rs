@@ -2211,21 +2211,31 @@ impl Render for PreferencesView {
 fn section_card(title: &'static str, rows: Vec<AnyElement>) -> gpui::Div {
     div()
         .w_full()
-        .mb(u(14.0))
+        .mb(u(16.0))
         .rounded(u(crate::R_LG))
+        .border_1()
+        .border_color(crate::rgb(CLR_RULE))
         .bg(crate::rgb(CLR_SURFACE))
-        .p(u(18.0))
+        .px(u(20.0))
+        .py(u(18.0))
         .child(
             div()
-                .mb(u(8.0))
-                .pb(u(8.0))
+                .mb(u(10.0))
+                .pb(u(10.0))
                 .border_b_1()
                 .border_color(crate::rgb(CLR_RULE))
-                .font_family(fonts::mono())
-                .text_size(u(10.5))
-                .font_weight(FontWeight::SEMIBOLD)
-                .text_color(crate::rgb(CLR_ACCENT_FG))
-                .child(title),
+                .flex()
+                .items_center()
+                .gap(u(8.0))
+                .child(div().w(u(2.0)).h(u(11.0)).rounded(u(1.0)).bg(crate::rgb(CLR_ACCENT)))
+                .child(
+                    div()
+                        .font_family(fonts::mono())
+                        .text_size(u(10.5))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(crate::rgb(CLR_ACCENT_FG))
+                        .child(title.to_uppercase()),
+                ),
         )
         .children(rows)
 }

@@ -6,7 +6,7 @@ use crate::images::TextureCache;
 use crate::library::ResumeReading;
 use crate::registry::ExtensionRegistry;
 use crate::store::{LibraryEntry, LibraryStore, ago, epoch_ms};
-use crate::{CLR_ACCENT, CLR_ACCENT_FG, CLR_BODY, CLR_FAINT, CLR_HOVER, CLR_MUTED, R_SM, CLR_RULE, CLR_TEXT, u};
+use crate::{CLR_ACCENT, CLR_ACCENT_FG, CLR_BODY, CLR_FAINT, CLR_HOVER, CLR_MUTED, CLR_RULE, CLR_SURFACE, CLR_TEXT, u};
 use gpui::{
     AnyElement, Context, Entity, EventEmitter, FontWeight, InteractiveElement, IntoElement,
     ParentElement, Render, StatefulInteractiveElement, Styled, Subscription, Window, div,
@@ -105,20 +105,32 @@ impl ReadingLog {
             .group("history-row")
             .relative()
             .w_full()
+            .mb(u(8.0))
             .flex()
             .items_center()
             .gap(u(14.0))
             .pl(u(26.0))
-            .pr(u(10.0))
-            .py(u(10.0))
-            .rounded(u(R_SM))
-            .border_b_1()
+            .pr(u(14.0))
+            .py(u(12.0))
+            .rounded(u(crate::R_LG))
+            .border_1()
             .border_color(crate::rgb(CLR_RULE))
+            .bg(crate::rgb(CLR_SURFACE))
             .cursor_pointer()
-            .hover(|style| style.bg(crate::rgb(CLR_HOVER)))
+            .hover(|style| {
+                style
+                    .bg(crate::rgb(CLR_HOVER))
+                    .border_color(crate::rgb(crate::CLR_LINE))
+            })
             .child(timeline_line)
             .child(timeline_dot)
-            .child(div().flex_none().child(cover(art, &series_title, 42.0, 60.0, 0)))
+            .child(
+                div()
+                    .flex_none()
+                    .rounded(u(crate::R_SM))
+                    .overflow_hidden()
+                    .child(cover(art, &series_title, 42.0, 60.0, 0)),
+            )
             .child(
                 div()
                     .flex_1()

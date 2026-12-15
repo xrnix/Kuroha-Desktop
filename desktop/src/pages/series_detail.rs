@@ -5,12 +5,12 @@ use crate::images::TextureCache;
 use crate::controls::{InputSignal, InputField};
 use crate::store::{LibraryStore, initial_hidden_groups, epoch_ms, group_chapter_counts, filter_visible_chapters};
 use crate::{
-    CLR_ACCENT, CLR_ACCENT_FG, CLR_BG, CLR_BODY, CLR_FAINT, CLR_HOVER, CLR_LINE, CLR_MUTED, CLR_RULE, CLR_SURFACE, SourceHandle, CLR_TEXT, heading, pill, u,
+    CLR_ACCENT, CLR_ACCENT_FG, CLR_BG, CLR_BODY, CLR_FAINT, CLR_HOVER, CLR_LINE, CLR_MUTED, CLR_RULE, CLR_SURFACE, SourceHandle, CLR_TEXT, pill, u,
 };
 use gpui::{
     AnimationExt as _,
     AnyElement, App, AppContext, Bounds, Context, Corners, Entity, EventEmitter, FocusHandle,
-    FontWeight, Hsla, InteractiveElement, IntoElement, KeyDownEvent, ListAlignment, ListState,
+    FontWeight, InteractiveElement, IntoElement, KeyDownEvent, ListAlignment, ListState,
     ObjectFit, ParentElement, Point, Render, ScrollHandle, SharedString,
     StatefulInteractiveElement, Styled, StyledImage, Subscription, Window, canvas, div, fill, img,
     list, point, prelude::FluentBuilder, px, relative, size,
@@ -20,8 +20,7 @@ use std::collections::{BTreeSet, HashSet};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-const DATE_COL_W: f32 = 96.0;
-const DRAWER_PAD: f32 = 20.0;
+const DRAWER_PAD: f32 = 24.0;
 pub const DRAWER_PANEL_W: f32 = 468.0;
 
 pub enum DrawerSignal {
@@ -38,9 +37,16 @@ pub enum DrawerSignal {
 enum ListRow {
     Hero,
     Toolbar,
-    ColumnHeader,
     Chapter(usize),
     Empty,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ChapterFilter {
+    All,
+    Unread,
+    Bookmarked,
+    Offline,
 }
 
 struct CategoryPopover {
@@ -157,6 +163,8 @@ pub struct SeriesDrawer {
     context_menu: Option<(usize, Point<gpui::Pixels>)>,
     tracking_drawer: Option<Entity<crate::tracking::TrackerPanel>>,
     query: String,
+    chapter_filter: ChapterFilter,
+    desc_expanded: bool,
     group_counts: Vec<(String, usize)>,
     desc_blocks: Vec<crate::rich::RichBlock>,
     dl_completed_gen: u64,
@@ -266,6 +274,8 @@ impl SeriesDrawer {
             context_menu: None,
             tracking_drawer: None,
             query: String::new(),
+            chapter_filter: ChapterFilter::All,
+            desc_expanded: false,
             group_counts: counts,
             desc_blocks: parsed_desc,
             dl_completed_gen: done_gen,
@@ -1422,7 +1432,7 @@ impl SeriesDrawer {
                 .flex()
                 .items_center()
                 .gap(u(10.0))
-                .rounded(u(6.0))
+                .rounded(u(crate::R_SM))
                 .cursor_pointer()
                 .hover(|s| s.bg(crate::rgb(crate::CLR_HOVER)))
                 .child(
@@ -1743,26 +1753,6 @@ impl SeriesDrawer {
         match self.row_plan.get(idx).copied() {
             Some(ListRow::Hero) => self.render_hero(cx),
             Some(ListRow::Toolbar) => self.render_toolbar(cx),
-            Some(ListRow::ColumnHeader) => div()
-                .w_full()
-                .px(u(DRAWER_PAD))
-                .pt(u(14.0))
-                .child(
-                    mono_div()
-                        .w_full()
-                        .text_size(u(12.0))
-                        .text_color(crate::rgb(CLR_FAINT))
-                        .flex()
-                        .py_2()
-                        .px(u(4.0))
-                        .gap_3()
-                        .border_b_1()
-                        .border_color(crate::rgb(CLR_LINE))
-                        .child(div().flex_1().child("CHAPTER"))
-                        .child(div().w(u(DATE_COL_W)).child("DATE"))
-                        .child(div().w(u(24.0))),
-                )
-                .into_any_element(),
             Some(ListRow::Chapter(r)) => {
                 let ch_idx = self.index.row_indices[r];
                 let ch = &self.index.filtered[ch_idx];
@@ -1773,96 +1763,134 @@ impl SeriesDrawer {
                     .filter(|ms| *ms > 0)
                     .map(format_iso_date)
                     .unwrap_or_default();
-                let group = ch["scanlator"].as_str().unwrap_or("").to_string();
+                let group = ch["scanlator"].as_str().unwrap_or("").trim().to_string();
                 let is_read = self.index.completion_mask.get(ch_idx).copied().unwrap_or(false);
                 let is_bookmarked = ch["url"]
                     .as_str()
                     .is_some_and(|u| self.index.saved_marks.contains(u));
                 let menu_active = self.context_menu.is_some_and(|(m, _)| m == ch_idx);
 
+                let meta_line: String = match (!group.is_empty(), !date_str.is_empty()) {
+                    (true, true) => format!("{group} · {date_str}"),
+                    (true, false) => group,
+                    (false, true) => date_str,
+                    (false, false) => String::new(),
+                };
+
                 div()
                     .w_full()
                     .px(u(DRAWER_PAD))
+                    .pb(u(6.0))
                     .child(
                         div()
                             .id(("chapter", ch_idx))
                             .group("chapter-row")
-                            .when(menu_active, |d| d.bg(crate::rgb(CLR_SURFACE)))
                             .w_full()
+                            .px(u(14.0))
+                            .py(u(11.0))
+                            .rounded(u(crate::R_LG))
+                            .border_1()
+                            .border_color(crate::rgb(if menu_active {
+                                CLR_ACCENT
+                            } else if is_read {
+                                CLR_BG
+                            } else {
+                                CLR_RULE
+                            }))
+                            .bg(crate::rgb(if menu_active {
+                                CLR_HOVER
+                            } else if is_read {
+                                CLR_BG
+                            } else {
+                                CLR_SURFACE
+                            }))
+                            .hover(|s| {
+                                s.bg(crate::rgb(CLR_HOVER))
+                                    .border_color(crate::rgb(CLR_LINE))
+                            })
+                            .cursor_pointer()
                             .flex()
                             .items_center()
-                            .py(u(14.0))
-                            .px(u(4.0))
-                            .border_b_1()
-                            .border_color(crate::rgb(CLR_RULE))
-                            .hover(|s| s.bg(crate::rgb(CLR_SURFACE)))
-                            .cursor_pointer()
-                            .gap_3()
+                            .gap(u(12.0))
+                            .child(if is_bookmarked {
+                                div()
+                                    .flex_none()
+                                    .size(u(24.0))
+                                    .rounded(u(crate::R_SM))
+                                    .bg(crate::rgb(CLR_BG))
+                                    .border_1()
+                                    .border_color(crate::rgb(CLR_ACCENT))
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .child(
+                                        gpui::svg()
+                                            .path("icons/bookmark.svg")
+                                            .size(u(12.0))
+                                            .text_color(crate::rgb(CLR_ACCENT_FG)),
+                                    )
+                                    .into_any_element()
+                            } else if !is_read {
+                                div()
+                                    .flex_none()
+                                    .w(u(3.0))
+                                    .h(u(22.0))
+                                    .rounded_full()
+                                    .bg(crate::rgb(CLR_ACCENT))
+                                    .into_any_element()
+                            } else {
+                                div()
+                                    .flex_none()
+                                    .w(u(16.0))
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .child(crate::check(12.0, CLR_FAINT))
+                                    .into_any_element()
+                            })
                             .child(
                                 div()
                                     .flex_1()
                                     .min_w_0()
+                                    .flex()
+                                    .flex_col()
+                                    .gap(u(2.0))
                                     .child(
                                         div()
-                                            .flex()
-                                            .items_center()
-                                            .gap(u(7.0))
-                                            .when(!is_read && !is_bookmarked, |d| {
-                                                d.child(
-                                                    div()
-                                                        .flex_none()
-                                                        .size(u(5.0))
-                                                        .rounded(u(2.5))
-                                                        .bg(crate::rgb(CLR_ACCENT)),
-                                                )
+                                            .min_w_0()
+                                            .truncate()
+                                            .text_size(u(13.5))
+                                            .font_weight(if is_read {
+                                                FontWeight::NORMAL
+                                            } else {
+                                                FontWeight::MEDIUM
                                             })
-                                            .when(is_bookmarked, |d| {
-                                                d.child(
-                                                    gpui::svg()
-                                                        .path("icons/bookmark.svg")
-                                                        .flex_none()
-                                                        .size(u(12.0))
-                                                        .text_color(crate::rgb(CLR_ACCENT)),
-                                                )
-                                            })
-                                            .child(
-                                                div()
-                                                    .min_w_0()
-                                                    .truncate()
-                                                    .font_weight(FontWeight::MEDIUM)
-                                                    .text_color(crate::rgb(if is_read {
-                                                        CLR_FAINT
-                                                    } else {
-                                                        CLR_TEXT
-                                                    }))
-                                                    .child(ch_name),
-                                            ),
+                                            .text_color(crate::rgb(if is_read {
+                                                CLR_MUTED
+                                            } else {
+                                                CLR_TEXT
+                                            }))
+                                            .child(ch_name),
                                     )
-                                    .when(!group.is_empty(), |d| {
+                                    .when(!meta_line.is_empty(), |d| {
                                         d.child(
                                             div()
                                                 .truncate()
-                                                .text_size(u(12.0))
+                                                .font_family(crate::fonts::mono())
+                                                .text_size(u(11.0))
                                                 .text_color(crate::rgb(CLR_FAINT))
-                                                .child(group),
+                                                .child(meta_line),
                                         )
                                     }),
                             )
                             .children(self.render_download_badge(ch_idx, cx))
                             .child(
-                                mono_div()
-                                    .flex_none()
-                                    .w(u(DATE_COL_W))
-                                    .text_color(crate::rgb(if is_read { CLR_FAINT } else { CLR_MUTED }))
-                                    .child(date_str),
-                            )
-                            .child(
                                 div()
                                     .id(("more", ch_idx))
                                     .flex_none()
-                                    .w(u(24.0))
-                                    .h(u(24.0))
-                                    .rounded(u(6.0))
+                                    .w(u(26.0))
+                                    .h(u(26.0))
+                                    .rounded(u(crate::R_SM))
                                     .flex()
                                     .items_center()
                                     .justify_center()
@@ -1871,7 +1899,7 @@ impl SeriesDrawer {
                                     .when(menu_active, |d| d.visible())
                                     .group_hover("chapter-row", |s| s.visible())
                                     .hover(|s| {
-                                        s.bg(crate::rgb(crate::CLR_HOVER))
+                                        s.bg(crate::rgb(CLR_BG))
                                             .text_color(crate::rgb(CLR_TEXT))
                                     })
                                     .child(crate::icon("icons/more.svg", 16.0))
@@ -1914,12 +1942,12 @@ impl SeriesDrawer {
     }
 
     fn render_toolbar(&mut self, cx: &mut Context<Self>) -> AnyElement {
-        let count_label = if self.index.filtered.len() == self.all_chapters.len() {
+        let count_label = if self.index.row_indices.len() == self.all_chapters.len() {
             format!("{}", self.all_chapters.len())
         } else {
             format!(
-                "{} of {}",
-                self.index.filtered.len(),
+                "{} / {}",
+                self.index.row_indices.len(),
                 self.all_chapters.len()
             )
         };
@@ -1930,46 +1958,139 @@ impl SeriesDrawer {
         let oldest_first = self.store.read(cx).prefs().chapters_oldest_first;
         let sort_btn = div()
             .id("sort-chapters")
-            .h(u(34.0))
-            .px(u(12.0))
-            .rounded(u(crate::R_SM))
+            .h(u(32.0))
+            .px(u(11.0))
+            .rounded(u(8.0))
+            .bg(crate::rgb(CLR_SURFACE))
             .border_1()
-            .border_color(crate::rgb(CLR_LINE))
+            .border_color(crate::rgb(CLR_RULE))
             .flex()
             .items_center()
-            .text_size(u(13.0))
+            .text_size(u(12.5))
+            .text_color(crate::rgb(CLR_BODY))
             .cursor_pointer()
-            .hover(|s| s.bg(crate::rgb(CLR_SURFACE)))
+            .hover(|s| s.bg(crate::rgb(CLR_HOVER)).border_color(crate::rgb(CLR_LINE)).text_color(crate::rgb(CLR_TEXT)))
             .child(if oldest_first {
-                "Oldest first"
+                "↑ Oldest"
             } else {
-                "Newest first"
+                "↓ Newest"
             })
             .on_click(cx.listener(move |this, _, _, cx| {
                 this.store.update(cx, |s, cx| {
                     s.mutate_prefs(cx, |p| p.chapters_oldest_first = !oldest_first);
                 });
+                this.index.revision = this.index.revision.wrapping_add(1);
                 this.list_state.remeasure();
+            }));
+
+        let active_filter = self.chapter_filter;
+        let has_bookmarks = !self.index.saved_marks.is_empty();
+        let has_offline = !self.downloaded_names.is_empty();
+        let mut filter_tabs: Vec<(ChapterFilter, &'static str)> = vec![
+            (ChapterFilter::All, "All"),
+            (ChapterFilter::Unread, "Unread"),
+        ];
+        if has_bookmarks {
+            filter_tabs.push((ChapterFilter::Bookmarked, "Bookmarked"));
+        }
+        if has_offline {
+            filter_tabs.push((ChapterFilter::Offline, "Offline"));
+        }
+
+        let filter_bar = div()
+            .p(u(3.0))
+            .rounded(u(8.0))
+            .bg(crate::rgb(CLR_SURFACE))
+            .border_1()
+            .border_color(crate::rgb(CLR_RULE))
+            .flex()
+            .items_center()
+            .gap(u(2.0))
+            .children(filter_tabs.into_iter().map(|(kind, label)| {
+                let is_on = active_filter == kind;
+                div()
+                    .id(("ch-filter", kind as usize))
+                    .px(u(9.0))
+                    .py(u(4.0))
+                    .rounded(u(5.0))
+                    .cursor_pointer()
+                    .text_size(u(12.0))
+                    .font_weight(if is_on {
+                        FontWeight::SEMIBOLD
+                    } else {
+                        FontWeight::MEDIUM
+                    })
+                    .when(is_on, |d| {
+                        d.bg(crate::rgb(CLR_HOVER))
+                            .text_color(crate::rgb(CLR_ACCENT_FG))
+                    })
+                    .when(!is_on, |d| {
+                        d.text_color(crate::rgb(CLR_MUTED))
+                            .hover(|s| s.text_color(crate::rgb(CLR_TEXT)))
+                    })
+                    .child(label)
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.chapter_filter = kind;
+                        this.index.revision = this.index.revision.wrapping_add(1);
+                        cx.notify();
+                    }))
             }));
 
         div()
             .w_full()
             .px(u(DRAWER_PAD))
+            .pt(u(18.0))
+            .pb(u(12.0))
             .child(
                 div()
                     .w_full()
                     .flex()
                     .flex_col()
-                    .gap_3()
+                    .gap(u(10.0))
                     .child(
                         div()
                             .w_full()
                             .flex()
-                            .items_end()
-                            .gap_4()
-                            .child(div().flex_1().min_w_0().child(heading("Chapters", count_label)))
-                            .child(sort_btn)
-                            .children(group_picker),
+                            .flex_wrap()
+                            .items_center()
+                            .justify_between()
+                            .gap(u(10.0))
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap(u(10.0))
+                                    .child(
+                                        div()
+                                            .font_family(crate::fonts::display())
+                                            .font_weight(FontWeight::BOLD)
+                                            .text_size(u(19.0))
+                                            .text_color(crate::rgb(CLR_TEXT))
+                                            .child("Chapters"),
+                                    )
+                                    .child(
+                                        div()
+                                            .px(u(8.0))
+                                            .py(u(2.0))
+                                            .rounded_full()
+                                            .bg(crate::rgb(CLR_SURFACE))
+                                            .border_1()
+                                            .border_color(crate::rgb(CLR_RULE))
+                                            .font_family(crate::fonts::mono())
+                                            .text_size(u(11.0))
+                                            .text_color(crate::rgb(CLR_MUTED))
+                                            .child(count_label),
+                                    )
+                                    .child(filter_bar),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap(u(8.0))
+                                    .child(sort_btn)
+                                    .children(group_picker),
+                            ),
                     )
                     .when(self.errored, |d| {
                         let web_url = if self.manga_url().starts_with("http") {
@@ -2664,7 +2785,7 @@ impl SeriesDrawer {
             .into_any_element()
     }
 
-    fn render_hero(&mut self, _cx: &mut Context<Self>) -> AnyElement {
+    fn render_hero(&mut self, cx: &mut Context<Self>) -> AnyElement {
         let title = self.field_text("title").unwrap_or_default();
         let mut staff = Vec::new();
         for item in [self.field_text("author"), self.field_text("artist")].into_iter().flatten() {
@@ -2675,31 +2796,62 @@ impl SeriesDrawer {
         }
         let creators: SharedString = staff.join(" · ").into();
         let pub_status = match self.manga["status"].as_i64() {
-            Some(1) => Some("ONGOING"),
-            Some(2) | Some(4) => Some("COMPLETED"),
-            Some(3) => Some("LICENSED"),
-            Some(5) => Some("CANCELLED"),
-            Some(6) => Some("ON HIATUS"),
+            Some(1) => Some(("Ongoing", true)),
+            Some(2) | Some(4) => Some(("Completed", false)),
+            Some(3) => Some(("Licensed", false)),
+            Some(5) => Some(("Cancelled", false)),
+            Some(6) => Some(("On Hiatus", false)),
             _ => None,
         };
         let total_chaps = self.index.filtered.len();
         let read_chaps = self.index.completion_mask.iter().filter(|&&done| done).count();
+        let unread_chaps = total_chaps.saturating_sub(read_chaps);
         let read_ratio = if total_chaps == 0 {
             0.0
         } else {
             (read_chaps as f32 / total_chaps as f32).clamp(0.0, 1.0)
         };
         let offline_chaps = self.downloaded_names.len();
+        let source_badge = if self.offline_only {
+            "Local".to_string()
+        } else if self.source.lang.is_empty() {
+            self.source.name.clone()
+        } else {
+            format!("{} · {}", self.source.name, self.source.lang.to_uppercase())
+        };
+
+        let resume_target = self
+            .store
+            .read(cx)
+            .get(&self.source.id, self.manga_url())
+            .and_then(|entry| entry.progress.as_ref())
+            .and_then(|prog| {
+                let idx = self
+                    .index
+                    .filtered
+                    .iter()
+                    .position(|ch| ch["url"] == prog.ep_url.as_str())?;
+                Some((idx, prog.page, prog.ep_title.clone()))
+            });
+
+        let desc_total = self.desc_blocks.len();
+        let desc_collapsible = desc_total > 2;
+        let desc_expanded = self.desc_expanded;
+        let visible_blocks = if desc_collapsible && !desc_expanded {
+            &self.desc_blocks[..2]
+        } else {
+            &self.desc_blocks[..]
+        };
 
         div()
             .w_full()
             .flex()
             .flex_col()
-            .gap(u(12.0))
-            .px(u(DRAWER_PAD + 8.0))
-            .pt(u(32.0))
-            .pb(u(24.0))
-            .pr(u(crate::titlebar::controls_reserve() + 80.0))
+            .gap(u(14.0))
+            .px(u(DRAWER_PAD))
+            .pt(u(28.0))
+            .pb(u(20.0))
+            .pr(u(crate::titlebar::controls_reserve() + 64.0))
             .border_b_1()
             .border_color(crate::rgb(CLR_RULE))
             .child(
@@ -2708,19 +2860,27 @@ impl SeriesDrawer {
                     .flex_wrap()
                     .items_center()
                     .gap(u(8.0))
-                    .font_family(crate::fonts::mono())
-                    .text_size(u(10.5))
-                    .when_some(pub_status, |d, st| {
+                    .when_some(pub_status, |d, (label, is_ongoing)| {
                         d.child(
                             div()
+                                .px(u(9.0))
+                                .py(u(3.0))
+                                .rounded_full()
+                                .bg(crate::rgb(CLR_SURFACE))
+                                .border_1()
+                                .border_color(crate::rgb(if is_ongoing {
+                                    CLR_ACCENT
+                                } else {
+                                    CLR_RULE
+                                }))
                                 .flex()
                                 .items_center()
                                 .gap(u(6.0))
                                 .child(
                                     div()
-                                        .size(u(5.0))
+                                        .size(u(6.0))
                                         .rounded_full()
-                                        .bg(crate::rgb(if st == "ONGOING" {
+                                        .bg(crate::rgb(if is_ongoing {
                                             CLR_ACCENT
                                         } else {
                                             CLR_MUTED
@@ -2728,85 +2888,216 @@ impl SeriesDrawer {
                                 )
                                 .child(
                                     div()
-                                        .text_color(crate::rgb(if st == "ONGOING" {
+                                        .font_family(crate::fonts::mono())
+                                        .text_size(u(10.5))
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(crate::rgb(if is_ongoing {
                                             CLR_ACCENT_FG
                                         } else {
-                                            CLR_MUTED
+                                            CLR_BODY
                                         }))
-                                        .child(st),
+                                        .child(label),
                                 ),
                         )
-                        .child(div().text_color(crate::rgb(CLR_FAINT)).child("·"))
                     })
                     .child(
                         div()
+                            .px(u(9.0))
+                            .py(u(3.0))
+                            .rounded_full()
+                            .bg(crate::rgb(CLR_SURFACE))
+                            .border_1()
+                            .border_color(crate::rgb(CLR_RULE))
+                            .font_family(crate::fonts::mono())
+                            .text_size(u(10.5))
                             .text_color(crate::rgb(CLR_MUTED))
-                            .child(format!("{total_chaps} CHAPTERS")),
+                            .child(source_badge),
                     )
                     .when(offline_chaps > 0, |d| {
-                        d.child(div().text_color(crate::rgb(CLR_FAINT)).child("·"))
-                            .child(
-                                div()
-                                    .text_color(crate::rgb(CLR_MUTED))
-                                    .child(format!("{offline_chaps} OFFLINE")),
-                            )
+                        d.child(
+                            div()
+                                .px(u(9.0))
+                                .py(u(3.0))
+                                .rounded_full()
+                                .bg(crate::rgb(CLR_SURFACE))
+                                .border_1()
+                                .border_color(crate::rgb(CLR_RULE))
+                                .font_family(crate::fonts::mono())
+                                .text_size(u(10.5))
+                                .text_color(crate::rgb(CLR_ACCENT_FG))
+                                .child(format!("{offline_chaps} offline")),
+                        )
                     }),
             )
             .child(
                 div()
-                    .font_family(crate::fonts::display())
-                    .font_weight(FontWeight::BOLD)
-                    .text_size(u(36.0))
-                    .line_height(relative(1.08))
-                    .text_color(crate::rgb(CLR_TEXT))
-                    .child(title),
+                    .flex()
+                    .flex_col()
+                    .gap(u(4.0))
+                    .child(
+                        div()
+                            .font_family(crate::fonts::display())
+                            .font_weight(FontWeight::BOLD)
+                            .text_size(u(32.0))
+                            .line_height(relative(1.1))
+                            .text_color(crate::rgb(CLR_TEXT))
+                            .child(title),
+                    )
+                    .when(!creators.is_empty(), |d| {
+                        d.child(
+                            div()
+                                .text_size(u(13.0))
+                                .text_color(crate::rgb(CLR_MUTED))
+                                .child(creators),
+                        )
+                    }),
             )
-            .when(!creators.is_empty(), |d| {
+            .when(total_chaps > 0 && (read_chaps > 0 || resume_target.is_some()), |d| {
+                let pct = (read_ratio * 100.0).round() as usize;
                 d.child(
                     div()
-                        .font_family(crate::fonts::mono())
-                        .text_size(u(12.0))
-                        .text_color(crate::rgb(CLR_MUTED))
-                        .child(creators),
+                        .max_w(u(760.0))
+                        .px(u(14.0))
+                        .py(u(11.0))
+                        .rounded(u(crate::R_LG))
+                        .bg(crate::rgb(CLR_SURFACE))
+                        .border_1()
+                        .border_color(crate::rgb(CLR_RULE))
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .gap(u(16.0))
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .flex()
+                                .flex_col()
+                                .gap(u(6.0))
+                                .child(
+                                    div()
+                                        .flex()
+                                        .items_baseline()
+                                        .justify_between()
+                                        .gap(u(10.0))
+                                        .child(
+                                            div()
+                                                .font_family(crate::fonts::mono())
+                                                .text_size(u(11.0))
+                                                .text_color(crate::rgb(CLR_BODY))
+                                                .child(format!(
+                                                    "{read_chaps} of {total_chaps} read · {unread_chaps} left"
+                                                )),
+                                        )
+                                        .child(
+                                            div()
+                                                .font_family(crate::fonts::mono())
+                                                .text_size(u(11.0))
+                                                .font_weight(FontWeight::SEMIBOLD)
+                                                .text_color(crate::rgb(CLR_ACCENT_FG))
+                                                .child(format!("{pct}%")),
+                                        ),
+                                )
+                                .child(
+                                    div()
+                                        .w_full()
+                                        .h(u(4.0))
+                                        .rounded_full()
+                                        .bg(crate::rgb(CLR_BG))
+                                        .overflow_hidden()
+                                        .child(
+                                            div()
+                                                .h_full()
+                                                .w(relative(read_ratio))
+                                                .rounded_full()
+                                                .bg(crate::rgb(CLR_ACCENT)),
+                                        ),
+                                ),
+                        )
+                        .when_some(resume_target, |card, (idx, page, ep_title)| {
+                            let short = if ep_title.chars().count() > 22 {
+                                let t: String = ep_title.chars().take(21).collect();
+                                format!("Resume · {t}…")
+                            } else {
+                                format!("Resume · {ep_title}")
+                            };
+                            card.child(
+                                div()
+                                    .id("hero-resume")
+                                    .flex_none()
+                                    .h(u(32.0))
+                                    .px(u(12.0))
+                                    .rounded(u(8.0))
+                                    .bg(crate::rgb(CLR_ACCENT))
+                                    .flex()
+                                    .items_center()
+                                    .cursor_pointer()
+                                    .text_size(u(12.0))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(crate::rgb(CLR_BG))
+                                    .hover(|s| s.opacity(0.9))
+                                    .child(short)
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.launch_episode(idx, page, cx);
+                                    })),
+                            )
+                        }),
                 )
             })
             .when(!self.desc_blocks.is_empty(), |d| {
                 d.child(
                     div()
-                        .max_w(u(680.0))
-                        .pt(u(6.0))
-                        .text_size(u(14.0))
-                        .line_height(relative(1.65))
-                        .text_color(crate::rgb(CLR_BODY))
-                        .child(crate::rich::paint_blocks(&self.desc_blocks)),
-                )
-            })
-            .when(read_chaps > 0 && total_chaps > 0, |d| {
-                let pct = (read_ratio * 100.0).round() as usize;
-                d.child(
-                    div()
-                        .pt(u(8.0))
+                        .max_w(u(760.0))
+                        .px(u(16.0))
+                        .py(u(13.0))
+                        .rounded(u(crate::R_LG))
+                        .bg(crate::rgb(CLR_SURFACE))
+                        .border_1()
+                        .border_color(crate::rgb(CLR_RULE))
                         .flex()
-                        .items_center()
-                        .gap(u(12.0))
+                        .flex_col()
+                        .gap(u(8.0))
                         .child(
                             div()
-                                .w(u(220.0))
-                                .h(u(2.0))
-                                .bg(crate::rgb(CLR_RULE))
+                                .flex()
+                                .items_center()
+                                .justify_between()
                                 .child(
                                     div()
-                                        .h_full()
-                                        .w(relative(read_ratio))
-                                        .bg(crate::rgb(CLR_ACCENT)),
-                                ),
+                                        .font_family(crate::fonts::mono())
+                                        .text_size(u(10.0))
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(crate::rgb(CLR_FAINT))
+                                        .child("SYNOPSIS"),
+                                )
+                                .when(desc_collapsible, |hdr| {
+                                    hdr.child(
+                                        div()
+                                            .id("toggle-synopsis")
+                                            .cursor_pointer()
+                                            .font_family(crate::fonts::mono())
+                                            .text_size(u(11.0))
+                                            .text_color(crate::rgb(CLR_ACCENT_FG))
+                                            .hover(|s| s.opacity(0.8))
+                                            .child(if desc_expanded {
+                                                "Show less"
+                                            } else {
+                                                "Show more"
+                                            })
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                this.desc_expanded = !this.desc_expanded;
+                                                this.list_state.remeasure_items(0..1);
+                                                cx.notify();
+                                            })),
+                                    )
+                                }),
                         )
                         .child(
                             div()
-                                .font_family(crate::fonts::mono())
-                                .text_size(u(11.0))
-                                .text_color(crate::rgb(CLR_MUTED))
-                                .child(format!("{read_chaps} of {total_chaps} read ({pct}%)")),
+                                .text_size(u(13.5))
+                                .line_height(relative(1.6))
+                                .text_color(crate::rgb(CLR_BODY))
+                                .child(crate::rich::paint_blocks(visible_blocks)),
                         ),
                 )
             })
@@ -2848,12 +3139,28 @@ impl Render for SeriesDrawer {
 
             let mut row_indices: Vec<usize> = (0..self.index.filtered.len())
                 .filter(|&i| {
-                    self.query.is_empty()
-                        || self.index.filtered[i]["name"]
+                    let ch = &self.index.filtered[i];
+                    let matches_query = self.query.is_empty()
+                        || ch["name"]
                             .as_str()
                             .unwrap_or("")
                             .to_lowercase()
-                            .contains(&self.query)
+                            .contains(&self.query);
+                    if !matches_query {
+                        return false;
+                    }
+                    match self.chapter_filter {
+                        ChapterFilter::All => true,
+                        ChapterFilter::Unread => {
+                            !self.index.completion_mask.get(i).copied().unwrap_or(false)
+                        }
+                        ChapterFilter::Bookmarked => ch["url"]
+                            .as_str()
+                            .is_some_and(|u| self.index.saved_marks.contains(u)),
+                        ChapterFilter::Offline => self
+                            .downloaded_names
+                            .contains(&crate::downloads::episode_dir_name(ch)),
+                    }
                 })
                 .collect();
             if self.store.read(cx).prefs().chapters_oldest_first {
@@ -2864,7 +3171,7 @@ impl Render for SeriesDrawer {
             self.index.built_revision = Some(self.index.revision);
         }
 
-        let mut plan = vec![ListRow::Hero, ListRow::Toolbar, ListRow::ColumnHeader];
+        let mut plan = vec![ListRow::Hero, ListRow::Toolbar];
         if self.index.row_indices.is_empty() {
             plan.push(ListRow::Empty);
         }
@@ -2874,9 +3181,9 @@ impl Render for SeriesDrawer {
         if prev_count == 0 {
             self.list_state.reset(plan.len());
         } else if plan.len() != prev_count {
-            self.list_state.splice(3..prev_count, plan.len() - 3);
+            self.list_state.splice(2..prev_count, plan.len() - 2);
         }
-        self.list_state.remeasure_items(0..3.min(plan.len()));
+        self.list_state.remeasure_items(0..2.min(plan.len()));
         self.row_plan = plan;
 
         let entity = cx.entity();
