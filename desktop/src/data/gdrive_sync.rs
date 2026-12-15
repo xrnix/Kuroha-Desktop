@@ -555,7 +555,7 @@ fn default_mihon_version(norm_name: &str) -> u32 {
     }
 }
 
-fn mihon_alias_names(norm_name: &str) -> &'static [&'static str] {
+pub(crate) fn mihon_alias_names(norm_name: &str) -> &'static [&'static str] {
     match norm_name {
         "allmanga" | "allanime" => &["AllAnime", "AllManga"],
         "mangaplus" | "mangaplusbyshueisha" => &["MANGA Plus by SHUEISHA"],
@@ -567,7 +567,7 @@ fn mihon_alias_names(norm_name: &str) -> &'static [&'static str] {
     }
 }
 
-fn norm_source_key(raw: &str) -> String {
+pub(crate) fn norm_source_key(raw: &str) -> String {
     let mut s = raw.trim().to_ascii_lowercase();
     for suffix in ["_v2", "_v3", "_v4", "_v5", "_en", "_ja", "_es", "_fr", "_de", "_id", "_pt", "_ru", "_zh"] {
         if s.ends_with(suffix) {
@@ -1553,6 +1553,32 @@ fn desktop_device_name() -> String {
         .unwrap_or_else(|| "Kuroha Desktop".to_string())
 }
 
+/// Map Desktop `tracker_client::SVC_*` IDs to Android `ScrobblerService.id` values.
+/// Android: 1=Shikimori, 2=AniList, 3=MAL, 4=Kitsu, 5=MangaBaka, 6=Comick.
+/// Desktop: 1=MAL, 2=AniList, 3=Kitsu, 4=Shikimori, 5=Bangumi, 7=MangaUpdates, 11=MangaBaka.
+fn desktop_tracker_to_android(tracker: i64) -> Option<i32> {
+    match tracker {
+        crate::track::SVC_SHIKIMORI => Some(1),
+        crate::track::SVC_ANILIST => Some(2),
+        crate::track::SVC_MAL => Some(3),
+        crate::track::SVC_KITSU => Some(4),
+        crate::track::SVC_MANGABAKA => Some(5),
+        _ => None,
+    }
+}
+
+/// Map Android `ScrobblerService.id` values to Desktop `tracker_client::SVC_*` IDs.
+fn android_scrobbler_to_desktop(scrobbler: i32) -> Option<i64> {
+    match scrobbler {
+        1 => Some(crate::track::SVC_SHIKIMORI),
+        2 => Some(crate::track::SVC_ANILIST),
+        3 => Some(crate::track::SVC_MAL),
+        4 => Some(crate::track::SVC_KITSU),
+        5 => Some(crate::track::SVC_MANGABAKA),
+        _ => None,
+    }
+}
+
 fn tracker_status_to_android(status: i64) -> Option<String> {
     match status {
         1 => Some("READING".into()),
@@ -1578,10 +1604,14 @@ fn android_status_to_tracker(status: Option<&str>) -> i64 {
 }
 
 pub(crate) fn category_uid_for(c: &ShelfCategory) -> String {
-    if c.uid != 0 {
+    if !c.sync_uid.trim().is_empty() {
+        c.sync_uid.trim().to_string()
+    } else if !c.name.trim().is_empty() {
+        format!("t:{}", c.name.trim())
+    } else if c.uid != 0 {
         format!("cat_{}", c.uid)
     } else {
-        format!("t:{}", c.name.trim())
+        "t:Default".to_string()
     }
 }
 
@@ -1615,9 +1645,17 @@ pub fn build_local_replica(
 
     let mut r_cats = Vec::new();
     let mut cat_uid_by_order: HashMap<i64, String> = HashMap::new();
+    let mut default_cat_uid = "t:Default".to_string();
+    let mut read_later_cat_uid = "t:Read Later".to_string();
     if flags.categories || flags.favourites {
         for c in categories {
             let uid = category_uid_for(c);
+            if c.name.trim().eq_ignore_ascii_case("Default") || uid == "t:Default" || uid == "cat_default" {
+                default_cat_uid = uid.clone();
+            }
+            if c.name.trim().eq_ignore_ascii_case("Read Later") || uid == "t:Read Later" {
+                read_later_cat_uid = uid.clone();
+            }
             cat_uid_by_order.insert(c.order, uid.clone());
             r_cats.push(RCategory {
                 uid,
@@ -1632,21 +1670,9 @@ pub fn build_local_replica(
                 v: c.version.max(1),
             });
         }
-        if r_cats.is_empty() {
-            r_cats.push(RCategory {
-                uid: "cat_default".into(),
-                title: "Default".into(),
-                sort_key: 0,
-                order: "NEWEST".into(),
-                track: true,
-                download_new_chapters: false,
-                is_visible_in_library: true,
-                created_at: 1,
-                deleted_at: 0,
-                v: 0,
-            });
-        }
     }
+    let mut needs_default_cat = false;
+    let mut needs_read_later_cat = false;
 
     let mut manga_list = Vec::new();
     let mut favs = Vec::new();
@@ -1735,27 +1761,29 @@ pub fn build_local_replica(
             });
         }
 
-        if flags.favourites && entry.pinned {
+        if flags.favourites && (entry.pinned || entry.read_later) {
             let v = entry.added_at.max(1);
-            if entry.shelves.is_empty() {
-                favs.push(RFavourite {
-                    manga_id: mid,
-                    category_uid: "cat_default".into(),
-                    sort_key: 0,
-                    is_pinned: false,
-                    created_at: entry.added_at.max(1),
-                    deleted_at: 0,
-                    v,
-                });
-            } else {
+            let mut emitted_any = false;
+            if entry.pinned {
                 for &shelf_id in &entry.shelves {
-                    let cuid = cat_uid_by_order
-                        .get(&shelf_id)
-                        .cloned()
-                        .unwrap_or_else(|| format!("cat_{shelf_id}"));
+                    if let Some(cuid) = cat_uid_by_order.get(&shelf_id) {
+                        favs.push(RFavourite {
+                            manga_id: mid,
+                            category_uid: cuid.clone(),
+                            sort_key: 0,
+                            is_pinned: false,
+                            created_at: entry.added_at.max(1),
+                            deleted_at: 0,
+                            v,
+                        });
+                        emitted_any = true;
+                    }
+                }
+                if !emitted_any {
+                    needs_default_cat = true;
                     favs.push(RFavourite {
                         manga_id: mid,
-                        category_uid: cuid,
+                        category_uid: default_cat_uid.clone(),
                         sort_key: 0,
                         is_pinned: false,
                         created_at: entry.added_at.max(1),
@@ -1763,6 +1791,17 @@ pub fn build_local_replica(
                         v,
                     });
                 }
+            } else if entry.read_later {
+                needs_read_later_cat = true;
+                favs.push(RFavourite {
+                    manga_id: mid,
+                    category_uid: read_later_cat_uid.clone(),
+                    sort_key: 0,
+                    is_pinned: false,
+                    created_at: entry.added_at.max(1),
+                    deleted_at: 0,
+                    v,
+                });
             }
         }
 
@@ -1862,17 +1901,32 @@ pub fn build_local_replica(
         }
 
         if flags.tracking {
+            let base_v = entry
+                .progress
+                .as_ref()
+                .map(|p| p.at)
+                .unwrap_or(0)
+                .max(entry.added_at);
             for link in &entry.track_links {
+                let Some(android_scrobbler) = desktop_tracker_to_android(link.tracker) else {
+                    continue;
+                };
+                let remote_id = if link.remote_id != 0 {
+                    link.remote_id as i32
+                } else {
+                    link.media_id as i32
+                };
+                let v = base_v.max(link.started).max(link.finished).max(1);
                 scrobblings.push(RScrobbling {
-                    scrobbler: link.tracker as i32,
-                    id: link.remote_id as i32,
+                    scrobbler: android_scrobbler,
+                    id: remote_id,
                     manga_id: mid,
                     target_id: link.media_id,
                     status: tracker_status_to_android(link.status),
                     chapter: link.last_read.round().max(0.0) as i32,
                     comment: None,
                     rating: link.score,
-                    v: entry.added_at.max(1),
+                    v,
                 });
             }
         }
@@ -1893,6 +1947,36 @@ pub fn build_local_replica(
     } else {
         Vec::new()
     };
+
+    if needs_default_cat && !r_cats.iter().any(|c| c.uid == default_cat_uid) {
+        r_cats.push(RCategory {
+            uid: default_cat_uid,
+            title: "Default".into(),
+            sort_key: 0,
+            order: "NEWEST".into(),
+            track: true,
+            download_new_chapters: false,
+            is_visible_in_library: true,
+            created_at: 1,
+            deleted_at: 0,
+            v: 1,
+        });
+    }
+    if needs_read_later_cat && !r_cats.iter().any(|c| c.uid == read_later_cat_uid) {
+        let next_sk = r_cats.iter().map(|c| c.sort_key).max().unwrap_or(0) + 1;
+        r_cats.push(RCategory {
+            uid: read_later_cat_uid,
+            title: "Read Later".into(),
+            sort_key: next_sk,
+            order: "NEWEST".into(),
+            track: true,
+            download_new_chapters: false,
+            is_visible_in_library: true,
+            created_at: 1,
+            deleted_at: 0,
+            v: 1,
+        });
+    }
 
     Replica {
         schema: REPLICA_SCHEMA,
@@ -1923,7 +2007,7 @@ pub struct RemoteMergePayload {
     pub outcome: GDriveSyncOutcome,
 }
 
-const MERGE_EPOCH: &str = "v2";
+const MERGE_EPOCH: &str = "v4";
 
 /// Full bidirectional sync cycle against Google Drive `appDataFolder`.
 #[allow(clippy::too_many_arguments)]
@@ -2477,10 +2561,14 @@ pub fn apply_replicas_to_library(
                     if let Some(existing) = categories.iter_mut().find(|c| {
                         category_uid_for(c) == rc.uid || c.name.eq_ignore_ascii_case(&rc.title)
                     }) {
+                        if existing.sync_uid.is_empty() {
+                            existing.sync_uid = rc.uid.clone();
+                        }
                         if rc.v > existing.version {
                             existing.name = rc.title.clone();
                             existing.flags = cat_flags;
                             existing.version = rc.v;
+                            existing.sync_uid = rc.uid.clone();
                         }
                         cat_id_by_remote_uid.insert(rc.uid.clone(), existing.order);
                     } else {
@@ -2491,6 +2579,7 @@ pub fn apply_replicas_to_library(
                             flags: cat_flags,
                             uid: next_order,
                             version: rc.v,
+                            sync_uid: rc.uid.clone(),
                         });
                         cat_id_by_remote_uid.insert(rc.uid.clone(), next_order);
                         merged_cats += 1;
@@ -2853,29 +2942,39 @@ pub fn apply_replicas_to_library(
             }
         }
         for (_, (_, sc)) in sc_winners {
-            let Some(mb) = manga_by_id.get(&sc.manga_id) else {
+            let Some(tracker) = android_scrobbler_to_desktop(sc.scrobbler) else {
                 continue;
             };
-            if mb.source.eq_ignore_ascii_case("LOCAL") {
-                continue;
-            }
-            let entry = find_or_insert_entry(
-                mb,
-                mapper,
-                entries,
-                &mut index,
-                false,
-                1,
-                &mut merged_series,
-            );
-            let tracker = sc.scrobbler as i64;
             let remote_id = sc.id as i64;
             let mapped_status = android_status_to_tracker(sc.status.as_deref());
-            if let Some(existing) = entry
-                .track_links
-                .iter_mut()
-                .find(|t| t.tracker == tracker && (t.remote_id == remote_id || remote_id == 0))
-            {
+            let (entry, fallback_title) = if let Some(mb) = manga_by_id.get(&sc.manga_id) {
+                if mb.source.eq_ignore_ascii_case("LOCAL") {
+                    continue;
+                }
+                let e = find_or_insert_entry(
+                    mb,
+                    mapper,
+                    entries,
+                    &mut index,
+                    false,
+                    1,
+                    &mut merged_series,
+                );
+                (e, mb.title.clone())
+            } else if let Some(existing_entry) = entries.values_mut().find(|e| {
+                e.manga.get("_gd_id").and_then(|v| v.as_i64()) == Some(sc.manga_id)
+            }) {
+                let title = existing_entry.title().to_string();
+                (existing_entry, title)
+            } else {
+                continue;
+            };
+            if let Some(existing) = entry.track_links.iter_mut().find(|t| {
+                t.tracker == tracker
+                    && (t.remote_id == remote_id
+                        || remote_id == 0
+                        || (sc.target_id > 0 && t.media_id == sc.target_id))
+            }) {
                 if (sc.chapter as f32) > existing.last_read {
                     existing.last_read = sc.chapter as f32;
                 }
@@ -2886,13 +2985,16 @@ pub fn apply_replicas_to_library(
                 if sc.target_id > 0 && existing.media_id == 0 {
                     existing.media_id = sc.target_id;
                 }
+                if remote_id != 0 && existing.remote_id == 0 {
+                    existing.remote_id = remote_id;
+                }
             } else {
                 entry.track_links.push(TrackerLink {
                     tracker,
                     remote_id,
                     media_id: sc.target_id,
                     url: String::new(),
-                    title: mb.title.clone(),
+                    title: fallback_title,
                     last_read: sc.chapter as f32,
                     total: 0,
                     score: sc.rating,
@@ -3424,5 +3526,234 @@ mod tests {
         );
 
         assert_eq!(entries.len(), 2, "same title on different sources must stay separate");
+    }
+
+    #[test]
+    fn test_library_categories_and_uncategorized_favourites_roundtrip() {
+        let catalog = vec![SourceCatalogEntry {
+            id: "rs:asura_scans::en".into(),
+            name: "Asura Scans".into(),
+            lang: "en".into(),
+            pkg: "kuroha.rust.asura_scans".into(),
+            base_url: "https://asurascans.com".into(),
+        }];
+        let mapper = SourceMapper::new(&catalog, true);
+        let flags = GDriveContentFlags {
+            favourites: true,
+            history: true,
+            categories: true,
+            bookmarks: true,
+            tracking: true,
+            sources: true,
+        };
+
+        // Android sends a custom category with "t:Reading" + a favourite in it
+        let mid1 = mihon_manga_id("MIHON_6247824327199706550", "/series/nano");
+        let remote = Replica {
+            schema: REPLICA_SCHEMA,
+            device_id: "android-1".into(),
+            device_name: "Phone".into(),
+            content: vec!["favourites".into()],
+            manga: vec![MangaBackup {
+                id: mid1,
+                title: "Nano Machine".into(),
+                url: "/series/nano".into(),
+                public_url: "https://asurascans.com/series/nano".into(),
+                source: "MIHON_6247824327199706550".into(),
+                ..MangaBackup::default()
+            }],
+            categories: vec![RCategory {
+                uid: "t:Reading".into(),
+                title: "Reading".into(),
+                sort_key: 1,
+                order: "NEWEST".into(),
+                track: true,
+                download_new_chapters: false,
+                is_visible_in_library: true,
+                created_at: 1000,
+                deleted_at: 0,
+                v: 1000,
+            }],
+            favourites: vec![RFavourite {
+                manga_id: mid1,
+                category_uid: "t:Reading".into(),
+                sort_key: 0,
+                is_pinned: false,
+                created_at: 1000,
+                deleted_at: 0,
+                v: 1000,
+            }],
+            ..Replica::default()
+        };
+
+        let mut entries = HashMap::new();
+        let mut categories = Vec::new();
+        let mut enabled_sources = Vec::new();
+        let mut local_tombstones = Vec::new();
+        apply_replicas_to_library(
+            &[remote],
+            &flags,
+            &mapper,
+            &mut entries,
+            &mut categories,
+            &mut enabled_sources,
+            &mut local_tombstones,
+        );
+
+        assert_eq!(categories.len(), 1);
+        assert_eq!(categories[0].sync_uid, "t:Reading");
+        assert!(entries.values().next().unwrap().pinned);
+
+        // Now add an uncategorized pinned manga AND a read-later manga on Desktop
+        let mut uncat = LibraryEntry::new(
+            "rs:asura_scans::en".into(),
+            "Asura Scans".into(),
+            json!({ "url": "/series/solo", "title": "Solo Leveling" }),
+        );
+        uncat.pinned = true;
+        uncat.added_at = 2000;
+        entries.insert("rs:asura_scans::en::/series/solo".into(), uncat);
+
+        let mut later = LibraryEntry::new(
+            "rs:asura_scans::en".into(),
+            "Asura Scans".into(),
+            json!({ "url": "/series/orv", "title": "ORV" }),
+        );
+        later.read_later = true;
+        later.added_at = 3000;
+        entries.insert("rs:asura_scans::en::/series/orv".into(), later);
+
+        let out = build_local_replica(
+            "desktop-1",
+            &flags,
+            &mapper,
+            &entries,
+            &categories,
+            &enabled_sources,
+            &local_tombstones,
+        );
+
+        // Every favourite's category_uid MUST exist in out.categories with v >= 1
+        let cat_uids: HashSet<&str> = out.categories.iter().map(|c| c.uid.as_str()).collect();
+        assert!(cat_uids.contains("t:Reading"), "Android sync_uid must round-trip verbatim");
+        assert!(cat_uids.contains("t:Default"), "Default category must be emitted even when custom categories exist");
+        assert!(cat_uids.contains("t:Read Later"), "Read Later category must be emitted");
+        for c in &out.categories {
+            assert!(c.v >= 1, "category {} must have v >= 1", c.uid);
+        }
+        assert_eq!(out.favourites.len(), 3);
+        for f in &out.favourites {
+            assert!(
+                cat_uids.contains(f.category_uid.as_str()),
+                "favourite references missing category {}",
+                f.category_uid
+            );
+        }
+    }
+
+    #[test]
+    fn test_scrobbler_service_id_mapping_roundtrip() {
+        // Android: 1=Shikimori, 2=AniList, 3=MAL, 4=Kitsu, 5=MangaBaka
+        // Desktop: 1=MAL, 2=AniList, 3=Kitsu, 4=Shikimori, 11=MangaBaka
+        assert_eq!(android_scrobbler_to_desktop(1), Some(crate::track::SVC_SHIKIMORI));
+        assert_eq!(android_scrobbler_to_desktop(2), Some(crate::track::SVC_ANILIST));
+        assert_eq!(android_scrobbler_to_desktop(3), Some(crate::track::SVC_MAL));
+        assert_eq!(android_scrobbler_to_desktop(4), Some(crate::track::SVC_KITSU));
+        assert_eq!(android_scrobbler_to_desktop(5), Some(crate::track::SVC_MANGABAKA));
+
+        assert_eq!(desktop_tracker_to_android(crate::track::SVC_SHIKIMORI), Some(1));
+        assert_eq!(desktop_tracker_to_android(crate::track::SVC_ANILIST), Some(2));
+        assert_eq!(desktop_tracker_to_android(crate::track::SVC_MAL), Some(3));
+        assert_eq!(desktop_tracker_to_android(crate::track::SVC_KITSU), Some(4));
+        assert_eq!(desktop_tracker_to_android(crate::track::SVC_MANGABAKA), Some(5));
+
+        let catalog = vec![SourceCatalogEntry {
+            id: "rs:asura_scans::en".into(),
+            name: "Asura Scans".into(),
+            lang: "en".into(),
+            pkg: "kuroha.rust.asura_scans".into(),
+            base_url: "https://asurascans.com".into(),
+        }];
+        let mapper = SourceMapper::new(&catalog, true);
+        let flags = GDriveContentFlags {
+            favourites: true,
+            history: true,
+            categories: true,
+            bookmarks: true,
+            tracking: true,
+            sources: true,
+        };
+        let mid = mihon_manga_id("MIHON_6247824327199706550", "/series/nano");
+        let remote = Replica {
+            schema: REPLICA_SCHEMA,
+            device_id: "android-1".into(),
+            device_name: "Phone".into(),
+            content: vec!["tracking".into()],
+            manga: vec![MangaBackup {
+                id: mid,
+                title: "Nano Machine".into(),
+                url: "/series/nano".into(),
+                public_url: "https://asurascans.com/series/nano".into(),
+                source: "MIHON_6247824327199706550".into(),
+                ..MangaBackup::default()
+            }],
+            scrobblings: vec![
+                RScrobbling {
+                    scrobbler: 3, // Android MAL
+                    id: 147272,
+                    manga_id: mid,
+                    target_id: 147272,
+                    status: Some("READING".into()),
+                    chapter: 42,
+                    comment: None,
+                    rating: 8.5,
+                    v: 5000,
+                },
+                RScrobbling {
+                    scrobbler: 5, // Android MangaBaka
+                    id: 999,
+                    manga_id: mid,
+                    target_id: 999,
+                    status: Some("COMPLETED".into()),
+                    chapter: 200,
+                    comment: None,
+                    rating: 9.0,
+                    v: 5000,
+                },
+            ],
+            ..Replica::default()
+        };
+
+        let mut entries = HashMap::new();
+        let mut categories = Vec::new();
+        let mut enabled_sources = Vec::new();
+        let mut local_tombstones = Vec::new();
+        apply_replicas_to_library(
+            &[remote],
+            &flags,
+            &mapper,
+            &mut entries,
+            &mut categories,
+            &mut enabled_sources,
+            &mut local_tombstones,
+        );
+
+        let entry = entries.values().next().unwrap();
+        assert_eq!(entry.track_links.len(), 2);
+        assert!(entry.track_links.iter().any(|l| l.tracker == crate::track::SVC_MAL && l.last_read == 42.0));
+        assert!(entry.track_links.iter().any(|l| l.tracker == crate::track::SVC_MANGABAKA && l.status == 2));
+
+        let out = build_local_replica(
+            "desktop-1",
+            &flags,
+            &mapper,
+            &entries,
+            &categories,
+            &enabled_sources,
+            &local_tombstones,
+        );
+        assert_eq!(out.scrobblings.len(), 2);
+        assert!(out.scrobblings.iter().any(|s| s.scrobbler == 3 && s.chapter == 42));
+        assert!(out.scrobblings.iter().any(|s| s.scrobbler == 5 && s.status.as_deref() == Some("COMPLETED")));
     }
 }

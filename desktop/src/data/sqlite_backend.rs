@@ -24,7 +24,7 @@ const DDL_SCRIPT: &str = concat!(
     "CREATE TABLE IF NOT EXISTS prefs_list (key CLR_TEXT NOT NULL, sub CLR_TEXT NOT NULL, pos INTEGER NOT NULL, value, PRIMARY KEY (key, sub, pos)) WITHOUT ROWID;\n",
     "CREATE TABLE IF NOT EXISTS font_prefs (key CLR_TEXT PRIMARY KEY, value CLR_TEXT NOT NULL);\n",
     "CREATE TABLE IF NOT EXISTS ext_repos (pos INTEGER PRIMARY KEY, url CLR_TEXT NOT NULL, name CLR_TEXT NOT NULL, key CLR_TEXT NOT NULL);\n",
-    "CREATE TABLE IF NOT EXISTS shelves (pos INTEGER PRIMARY KEY, name CLR_TEXT NOT NULL, sort INTEGER NOT NULL, flags INTEGER NOT NULL, uid INTEGER NOT NULL, version INTEGER NOT NULL);\n",
+    "CREATE TABLE IF NOT EXISTS shelves (pos INTEGER PRIMARY KEY, name CLR_TEXT NOT NULL, sort INTEGER NOT NULL, flags INTEGER NOT NULL, uid INTEGER NOT NULL, version INTEGER NOT NULL, sync_uid CLR_TEXT NOT NULL DEFAULT '');\n",
     "CREATE TABLE IF NOT EXISTS trackers (tracker INTEGER PRIMARY KEY, access CLR_TEXT NOT NULL, refresh CLR_TEXT NOT NULL, expires INTEGER NOT NULL, user CLR_TEXT NOT NULL, user_id INTEGER NOT NULL);\n",
     "CREATE TABLE IF NOT EXISTS library_entries (\n",
     "  key CLR_TEXT PRIMARY KEY, pos INTEGER NOT NULL, source CLR_TEXT NOT NULL, source_name CLR_TEXT NOT NULL, manga CLR_TEXT NOT NULL,\n",
@@ -609,10 +609,10 @@ fn flush_section(tx: &Transaction, section: &str, d: &Data) -> DbResult<()> {
         "shelves" => {
             tx.execute("DELETE FROM shelves", [])?;
             let mut stmt = tx.prepare_cached(
-                "INSERT INTO shelves(pos, name, sort, flags, uid, version) VALUES(?1, ?2, ?3, ?4, ?5, ?6)",
+                "INSERT INTO shelves(pos, name, sort, flags, uid, version, sync_uid) VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7)",
             )?;
             for (idx, shelf) in d.shelves.iter().enumerate() {
-                stmt.execute(params![idx as i64, shelf.name, shelf.order, shelf.flags, shelf.uid, shelf.version])?;
+                stmt.execute(params![idx as i64, shelf.name, shelf.order, shelf.flags, shelf.uid, shelf.version, shelf.sync_uid])?;
             }
         }
         _ => {
@@ -675,6 +675,17 @@ impl SqliteStore {
                     [],
                 )?;
             }
+            let has_sync_uid: bool = db
+                .prepare("PRAGMA table_info(shelves)")?
+                .query_map([], |row| row.get::<_, String>(1))?
+                .filter_map(Result::ok)
+                .any(|col| col == "sync_uid");
+            if !has_sync_uid {
+                db.execute(
+                    "ALTER TABLE shelves ADD COLUMN sync_uid CLR_TEXT NOT NULL DEFAULT ''",
+                    [],
+                )?;
+            }
             db.pragma_update(None, "user_version", DB_LAYOUT_VERSION)?;
             self.conn = Some(db);
         }
@@ -716,7 +727,7 @@ impl SqliteStore {
                 .collect::<Result<_, _>>()?;
 
             snapshot.shelves = conn
-                .prepare("SELECT name, sort, flags, uid, version FROM shelves ORDER BY pos")?
+                .prepare("SELECT name, sort, flags, uid, version, sync_uid FROM shelves ORDER BY pos")?
                 .query_map([], |row| {
                     Ok(ShelfCategory {
                         name: row.get(0)?,
@@ -724,6 +735,7 @@ impl SqliteStore {
                         flags: row.get(2)?,
                         uid: row.get(3)?,
                         version: row.get(4)?,
+                        sync_uid: row.get(5)?,
                     })
                 })?
                 .collect::<Result<_, _>>()?;
@@ -1184,6 +1196,7 @@ mod tests {
                 flags: 2,
                 uid: 3,
                 version: 4,
+                sync_uid: "t:Reading".into(),
             }],
             shelves_dirty: true,
             deleted_categories: vec!["Old".into(), "Older".into()],

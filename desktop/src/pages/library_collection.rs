@@ -271,6 +271,9 @@ impl LibraryCollectionView {
     ) -> bool {
         match tab {
             CategoryTab::All => {
+                if !(entry.pinned || entry.bookmarked || entry.read_later) {
+                    return false;
+                }
                 if entry.shelves.is_empty() {
                     return true;
                 }
@@ -1341,7 +1344,7 @@ impl Render for LibraryCollectionView {
                 .entries()
                 .iter()
                 .filter(|e| {
-                    (e.pinned || e.bookmarked || e.read_later)
+                    (e.pinned || e.bookmarked || e.read_later || !e.track_links.is_empty())
                         && !store.is_entry_hidden(ContentArea::LibraryView, e)
                 })
                 .cloned()

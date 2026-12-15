@@ -875,6 +875,7 @@ fn decode_rpc_reply(backup: &WireFrame, cursor: i64, full_requested: bool) -> Sy
             flags: c.get_i64(wire_tags::SHELF_BITS),
             uid: c.get_i64(wire_tags::SHELF_ID),
             version: c.get_i64(wire_tags::SHELF_REV),
+            sync_uid: String::new(),
         })
         .filter(|c| !c.name.is_empty())
         .collect();

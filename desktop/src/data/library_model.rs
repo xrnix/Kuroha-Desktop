@@ -105,6 +105,9 @@ pub struct ShelfCategory {
     pub uid: i64,
     #[serde(default)]
     pub version: i64,
+    /// Stable cross-device sync UID (matches Android's `"t:<title>"` or UUID sync key).
+    #[serde(default)]
+    pub sync_uid: String,
 }
 
 impl ShelfCategory {
@@ -1297,7 +1300,8 @@ impl LibraryStore {
             order: next_pos,
             flags,
             uid: id,
-            version: 1,
+            version: epoch_ms().max(1),
+            sync_uid: format!("t:{label}"),
         });
         self.data.shelves_dirty = true;
             self.gdrive_dirty_seq = self.gdrive_dirty_seq.wrapping_add(1);
@@ -1715,6 +1719,47 @@ impl LibraryStore {
         self.data.sites.get(pkg)
     }
 
+    pub fn remap_sources_for_engine(
+        &mut self,
+        map_fn: impl Fn(&str, &str) -> Option<(String, String)>,
+        cx: &mut Context<Self>,
+    ) -> usize {
+        if self.data.prefs.source_engine == SourceEngineMode::Both {
+            return 0;
+        }
+        let mut occupied: std::collections::HashSet<(String, String)> = self
+            .data
+            .series
+            .iter()
+            .map(|e| (e.source.clone(), e.url().to_string()))
+            .collect();
+        let mut remapped = 0usize;
+        for entry in &mut self.data.series {
+            let Some((new_id, new_name)) = map_fn(&entry.source, &entry.origin_label) else {
+                continue;
+            };
+            if new_id == entry.source {
+                continue;
+            }
+            let url = entry.url().to_string();
+            if occupied.contains(&(new_id.clone(), url.clone())) {
+                continue;
+            }
+            occupied.remove(&(entry.source.clone(), url.clone()));
+            occupied.insert((new_id.clone(), url));
+            entry.source = new_id;
+            if entry.origin_label.trim().is_empty() && !new_name.trim().is_empty() {
+                entry.origin_label = new_name;
+            }
+            remapped += 1;
+        }
+        if remapped > 0 {
+            self.queue_flush(cx);
+            cx.notify();
+        }
+        remapped
+    }
+
     pub fn save_enabled_sites(&mut self, pkg: &str, sites: Vec<String>, cx: &mut Context<Self>) {
         self.data.sites.insert(pkg.to_string(), sites);
         self.queue_flush(cx);
@@ -1923,6 +1968,7 @@ mod tests {
             flags: 0,
             uid: order,
             version: 1,
+            sync_uid: String::new(),
         }
     }
 
