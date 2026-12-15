@@ -1,42 +1,65 @@
 # Kuroha
 
-Kuroha is a native desktop manga, manhwa, and manhua reader built with Rust and GPUI. It runs as a fast, local-first desktop app with SQLite persistence, built-in AniList and MangaDex discovery, offline chapter archiving, and compatibility with Android Mihon/Tachiyomi extensions through a bundled JVM bridge.
+**Kuroha** is a free, open-source, native desktop manga, manhwa, and manhua reader built with **Rust** and **GPUI**. It is designed as a fast, local-first desktop app with SQLite persistence, a native pure-Rust source engine, optional Mihon/Tachiyomi extension compatibility, offline archiving, and true cross-platform sync with [Kuroha for Android](https://github.com/xrnix/Kuroha).
 
-Designed as the desktop counterpart to [Kuroha for Android](https://github.com/xrnix/Kuroha).
-
-> **Beta Notice:** Kuroha Desktop is currently in **beta** (`v0.8.0`). Core reading, library, offline downloads, and extension workflows are in place, though you may still run into rough edges, visual quirks, or source-specific bugs while things are actively polished. If something breaks, please open an issue on [GitHub Issues](https://github.com/xrnix/Kuroha-desktop/issues).
+> **Beta Notice:** Kuroha Desktop is in active **beta** (`v0.8.4`). Core reading, library, offline downloads, extension repositories, trackers, and cross-platform sync are in place, though source-specific quirks or rough edges can still happen. Please report issues on [GitHub Issues](https://github.com/xrnix/Kuroha-Desktop/issues).
 
 ---
 
-## Highlights
+## Key Features
 
-- **Explore without extensions** — Browse trending titles, top-rated charts, and recent updates pulled directly from AniList (with automatic MangaDex fallback). Filter by origin (Manga, Manhwa, Manhua), release status, content rating, all 18 official AniList genres, and 24+ themes/demographics. A two-tier memory and disk cache keeps repeat visits instant.
-- **Library & custom categories** — Organize your collection across **All**, custom categories, **Read Later**, **On Device**, **Bookmarks**, and **Tracking**. Each custom category has independent toggles for library visibility, feed update sweeps, inclusion in the global `All` tab, auto-downloads, and unread badges.
-- **Home & Feed** — Pick up where you left off with a resume hero, reading deck, recently added series, and offline-ready titles. Run background update sweeps across your library and read new chapter releases chronologically in **Feed**.
-- **Gallery-grade reader** — Read in **Left-to-Right**, **Right-to-Left**, or continuous **Webtoon** mode with optional page gaps, page preloading, a chapter drawer, a page scrubber, and an auto-hiding floating HUD.
-- **Offline downloads** — Queue whole series, all unread chapters, the next N unread chapters, or custom ranges (e.g. `1, 3, 5-10`) as image folders or `.cbz` archives. Pause, resume, or cancel per series. **Library → On Device** and **Downloads → Saved Offline** stay synced automatically.
-- **Trackers, Discord & Sync** — Link series to **AniList**, **MyAnimeList**, **Kitsu**, and **MangaUpdates**, broadcast reading status via **Discord Rich Presence** (with optional NSFW hiding), sync across devices with **SyncYomi**, and export or restore `.tachibk` backups.
-- **Extension hub & Challenge WebView** — Add extension repositories, manage installed sources, configure per-source preferences, and pass Cloudflare or site challenges inside an embedded WebView (`wry`).
+### Native GPU-Accelerated Reader
+- **Reading Modes**: **Left-to-Right**, **Right-to-Left**, and continuous **Webtoon** vertical strip mode with configurable page gaps, ultrawide side margins, scroll speed, and auto-detection for long-strip manhwa/manhua.
+- **Display & Comfort**: Reader canvas themes (**Default**, **OLED Black**, **Sepia**, **White**), **Night Dimming**, **Warm Eye-Care Tint**, configurable background page preloading, and an auto-hiding floating HUD with a page scrubber and slide-over chapter drawer.
+- **Modern Image Pipeline (`kuroha-media`)**: Native decoding for **AVIF** (`rav1d`), **JPEG XL** (`jxl-oxide`), **WebP**, **PNG**, and **JPEG**, webtoon slicing, and local `.cbz` / `.zip` / `.epub` reading with `ComicInfo.xml` metadata parsing.
+
+### Dual Source Engine (Zero Baked-In Sources)
+- **No Preloaded Sites**: Kuroha ships with **no baked-in source URLs or content repositories**. You choose and add your own extension repositories in **Extensions**.
+- **Pure-Rust Engine (`kuroha-sources`)**: Executes native Tier 1 CMS parsers, Tier 2 declarative specs, and Tier 3 sandboxed QuickJS scripts natively in Rust with minimal memory overhead. Supports Ed25519-signed Kuroha repositories (`index.json`) with unified multi-language brand grouping and mirror selection.
+- **Mihon / Tachiyomi Compatibility**: Optionally run Android extension JARs (`index.min.json` / `index.pb` repos) inside an isolated, memory-capped JVM bridge. Choose **Rust Only**, **JVM Only**, or **Both** in Settings—inactive engines stay at 0 MB RAM.
+- **Embedded Challenge WebView**: Handle Cloudflare or site verification challenges directly inside an embedded WebView (`wry`).
+
+### Cross-Platform Sync, Trackers & Backups
+- **Google Drive Sync (Schema v3)**: Sync your library, exact chapter & page reading progress, categories, bookmarks, tracking links, and sources seamlessly with **Kuroha for Android** using your own Google Drive's private `appDataFolder`. Supports debounced **On change** sync, scheduled intervals (5 min, 15 min, Hourly), or **Manual** sync.
+- **SyncYomi**: Built-in support for self-hosted SyncYomi servers.
+- **7 Native Trackers**: Link and sync reading progress with **AniList**, **MyAnimeList**, **Kitsu**, **Shikimori**, **Bangumi**, **MangaUpdates**, and **MangaBaka**.
+- **Backups & Discord**: Full `.tachibk` protobuf backup export and restore, plus optional **Discord Rich Presence** with NSFW hiding.
+
+### Discovery, Library & Command Palette
+- **Explore Without Extensions**: Browse **Trending**, **Top Rated**, and **Recently Updated** catalogs from AniList (with automatic MangaDex fallback), filter by origin, status, content rating, 18 genres, and 24+ themes, or hit **Surprise me** to open a random series from your installed sources (with an optional NSFW toggle in Settings).
+- **Library, Categories & Feed**: Organize titles across **All**, custom categories (with per-category visibility, feed sweep, auto-download, and unread-badge flags), **Read Later**, **On Device**, **Bookmarks**, and **Tracking**.
+- **Offline Downloads**: Queue whole series, all unread chapters, next N unread, or custom ranges (`1, 3, 5-10`) as image folders or `.cbz` archives with per-series pause, resume, and cancel.
+- **Instant Command Palette (`Ctrl+K` / `Cmd+K`)**: Resume recent reads, trigger quick actions, search your library (`#`), browse sources (`@`), or jump to any section (`>`) without touching the mouse.
+
+---
+
+## Privacy & Security
+
+- **100% Local-First**: Your library, history, and preferences live in a local SQLite database (`rusqlite`).
+- **Zero Telemetry & No Proprietary Backend**: No analytics, no crash-reporting phone-home, no ads, and no accounts required.
+- **Private Cloud Sync**: Google Drive sync uses only the restricted `drive.appdata` scope inside *your own* Google Drive account; OAuth refresh tokens and tracker credentials are stored in your OS keyring (`libsecret` / Keychain / Credential Manager).
+- **Incognito & Adult Content Controls**: Global Incognito mode, NSFW-only Incognito mode, Discord NSFW hiding, and a global **Disable NSFW** switch.
+- **Open Source**: Licensed under **GPL-3.0** and built transparently via GitHub Actions.
 
 ---
 
 ## Installation
 
-Download the installer or bundle for your platform from [GitHub Releases](https://github.com/xrnix/Kuroha-desktop/releases). Every release bundles its own trimmed `jlink` Java runtime for the extension bridge—no separate Java installation is needed.
+Download the latest build for your platform from [GitHub Releases](https://github.com/xrnix/Kuroha-Desktop/releases).
 
 ### Linux (Flatpak — recommended)
 ```bash
-flatpak install --user Kuroha-0.8.0-linux-x86_64.flatpak
+flatpak install --user Kuroha-0.8.4-linux-x86_64.flatpak
 flatpak run kuroha.xrnix.app
 ```
 
-For a portable install, extract `Kuroha-0.8.0-linux-x86_64.tar.gz` anywhere and launch `Kuroha/bin/kuroha-reader`.
+For a portable install, extract `Kuroha-0.8.4-linux-x86_64.tar.gz` anywhere and run `Kuroha/bin/kuroha-reader`.
 
 ### Windows
-Run `Kuroha-Setup-0.8.0-windows-x86_64.exe` (installs to `Program Files\Kuroha` by default), or extract `Kuroha-0.8.0-windows-x86_64.zip` and run `Kuroha\kuroha-reader.exe`.
+Run `Kuroha-Setup-0.8.4-windows-x86_64.exe` (installs to `Program Files\Kuroha` by default), or extract `Kuroha-0.8.4-windows-x86_64.zip` and run `Kuroha\kuroha-reader.exe`.
 
 ### macOS (Apple Silicon)
-Open `Kuroha-0.8.0-macos-arm64.dmg` and drag **Kuroha** into **Applications**. Release builds are ad-hoc signed; if Gatekeeper blocks the first launch, right-click **Kuroha** and choose **Open**.
+Open `Kuroha-0.8.4-macos-arm64.dmg` and drag **Kuroha** into **Applications**. Release builds are ad-hoc signed; if Gatekeeper blocks the first launch, right-click **Kuroha** and choose **Open**.
 
 ---
 
@@ -44,8 +67,8 @@ Open `Kuroha-0.8.0-macos-arm64.dmg` and drag **Kuroha** into **Applications**. R
 
 | Shortcut | Action |
 | --- | --- |
-| `Ctrl+K` / `Cmd+K` | Open global command palette |
-| `Ctrl+B` / `Cmd+B` | Toggle sidebar rail |
+| `Ctrl+K` / `Cmd+K` | Open global Command Palette (`#` series, `@` sources, `>` actions, `Tab` cycle scopes) |
+| `Ctrl+B` / `Cmd+B` | Toggle sidebar navigation rail |
 | `V` | Switch reader mode (Paged / Webtoon) |
 | `F` | Toggle fullscreen inside reader |
 | `Arrow Keys` / `Space` | Turn pages or scroll |
@@ -55,19 +78,18 @@ Open `Kuroha-0.8.0-macos-arm64.dmg` and drag **Kuroha** into **Applications**. R
 
 ## Architecture
 
-Kuroha splits rendering and I/O cleanly between Rust and a sandboxed JVM worker:
-
 ```
 kuroha-desktop/
-├── desktop/              # GPUI UI, SQLite store, download manager, reader, tracker & sync clients
-├── crates/kuroha-media/  # Image decoding (AVIF, JXL, WebP, PNG, JPEG), slicing, and archive readers
-├── jvm-bridge/           # Lightweight Kotlin/JVM shim executing Mihon/Tachiyomi extension JARs over stdin/stdout JSON-RPC
-└── packaging/            # Flatpak manifest, Inno Setup script, macOS Info.plist & DMG packager, icons
+├── desktop/                # GPUI UI, SQLite store, download manager, reader, tracker & sync clients
+├── crates/kuroha-sources/  # Pure-Rust source engine (Tier 1 CMS, Tier 2 declarative, Tier 3 QuickJS)
+├── crates/kuroha-media/    # Image decoding (AVIF, JXL, WebP, PNG, JPEG), slicing, CBZ/EPUB/ComicInfo
+├── jvm-bridge/             # Optional Kotlin/JVM worker for Mihon/Tachiyomi extension JARs (JSON-RPC)
+└── packaging/              # Flatpak manifest, Inno Setup installer, macOS DMG packager, icons
 ```
 
-- **UI & Rendering**: Native GPU-accelerated windowing via [GPUI](https://github.com/zed-industries/zed) with `Geist`, `Google Sans`, and `GeistMono` bundled directly into the binary.
-- **Persistence**: Local SQLite (`rusqlite`) with debounced writes, OS keyring integration (`keyring`) for tracker/sync tokens, and `.tachibk` protobuf backup support.
-- **Extension Isolation**: Extension JARs run out-of-process in a memory-capped JVM (`-Xmx64m` default, configurable in **Settings → Storage & Network**) so misbehaving sources never crash the UI.
+- **UI & Rendering**: Native GPU-accelerated rendering via [GPUI](https://github.com/zed-industries/zed) (Blade backend) with `Geist`, `Google Sans`, and `GeistMono` bundled directly into the binary.
+- **Persistence**: Local SQLite (`rusqlite`) with debounced writes, OS keyring integration (`keyring`), and `.tachibk` protobuf backup import/export.
+- **Extension Isolation**: Native Rust parsers run in-process with interrupt-guarded QuickJS; optional Mihon/Tachiyomi JARs run out-of-process in a memory-capped JVM (`-Xmx64m` default, configurable in **Settings → Storage & Network**).
 
 ---
 
@@ -75,8 +97,8 @@ kuroha-desktop/
 
 ### Prerequisites
 - **Rust** (stable, edition 2024)
-- **JDK 17+** (for building `jvm-bridge`)
-- **NASM** (needed by `rav1d` for AVIF assembly on Linux/Windows)
+- **NASM** (required by `rav1d` for AVIF assembly on Linux/Windows)
+- **JDK 17+** *(optional — only needed if building the `jvm-bridge` worker for Mihon/Tachiyomi JARs)*
 
 On **Ubuntu / Debian**, install the system headers first:
 ```bash
@@ -88,22 +110,18 @@ sudo apt install -y pkg-config libgtk-3-dev libwebkit2gtk-4.1-dev \
   libssl-dev nasm
 ```
 
-### 1. Build the JVM extension bridge
+### Build & Run
 ```bash
-cd jvm-bridge
-./gradlew installDist
-cd ..
-```
-
-### 2. Build and run the desktop app
-```bash
+# Build and launch the desktop app
 cargo run --release -p kuroha-reader
+
+# (Optional) Build the JVM extension bridge for Mihon/Tachiyomi JARs
+cd jvm-bridge && ./gradlew installDist && cd ..
 ```
 
-To run the test suite:
+### Run Tests
 ```bash
 cargo test --workspace
-(cd jvm-bridge && ./gradlew test)
 ```
 
 ---
@@ -116,7 +134,7 @@ cargo test --workspace
 | Generic Name | Manga Reader |
 | Package ID | `kuroha.xrnix.app` |
 | Install Directory | `Kuroha` |
-| Current Release | `v0.8.0` (Beta) — see [CHANGELOG.md](CHANGELOG.md) |
+| Current Release | `v0.8.4` (Beta) — see [CHANGELOG.md](CHANGELOG.md) |
 
 ---
 

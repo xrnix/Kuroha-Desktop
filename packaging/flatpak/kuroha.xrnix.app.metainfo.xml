@@ -16,10 +16,15 @@
     </p>
   </description>
   <launchable type="desktop-id">kuroha.xrnix.app.desktop</launchable>
-  <url type="homepage">https://github.com/xrnix/Kuroha-desktop</url>
-  <url type="bugtracker">https://github.com/xrnix/Kuroha-desktop/issues</url>
+  <url type="homepage">https://github.com/xrnix/Kuroha-Desktop</url>
+  <url type="bugtracker">https://github.com/xrnix/Kuroha-Desktop/issues</url>
   <content_rating type="oars-1.1" />
   <releases>
+    <release version="0.8.4" date="2026-12-15">
+      <description>
+        <p>Cross-platform Google Drive sync parity with exact page-level progress and debounced auto-sync, redesigned Command Palette, direct random-source Surprise me with NSFW toggle, cleaner Sync settings, Atsumaru page ordering fix, and parser/cache improvements.</p>
+      </description>
+    </release>
     <release version="0.8.3" date="2026-12-13">
       <description>
         <p>Lower-memory GPUI Blade backend, CPU spike fixes on source browse, on-demand JRE provisioning, single-flight image caching, native trackers, local metadata parsing, Google Drive sync parity, and parser engine updates.</p>

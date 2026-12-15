@@ -4,6 +4,26 @@ All notable changes to **Kuroha Desktop** (`kuroha.xrnix.app`) are documented in
 
 ---
 
+## [0.8.4] — 2026-12-15
+
+All-platform release for Linux (Flatpak + Tarball), Windows (Installer + Portable), and macOS (Apple Silicon DMG).
+
+### Cross-Platform Google Drive Sync
+- **True Android ↔ Desktop Parity**: Fixed reading progress sync so chapter-level page progress no longer overwrites total series read percentage, and added exact page-level (`page_index` / `page_count`) sync across devices.
+- **Full Replica Merge**: Resolved missing older Android entries during merge, aligned synced payload fields with Kuroha Android Schema v3, and added debounced **On change** auto-sync alongside 5 min, 15 min, Hourly, and Manual intervals.
+- **Cleaner Sync Settings**: Removed redundant OAuth Client ID/Secret input fields (using built-in credentials) and converted **Sync frequency** into an anchored dropdown menu.
+
+### Command Palette, Explore & Settings
+- **Command Palette Overhaul**: Instant keyboard-triggered open (no entrance delay), scope switcher (`All`, `Series`, `Sources`, `Actions`), prefix shortcuts (`#`, `@`, `>`), Continue Reading quick resume, SFW-first default source list, and ranked query matching.
+- **Direct "Surprise me"**: Picks a random installed source and random series and opens it directly in the series drawer instead of running a title search, with a new **Include NSFW in Surprise me** toggle under **Settings → Privacy & Content**.
+
+### Sources, Reader & Performance
+- **Atsumaru Page Ordering**: Fixed scrambled/cut-off page order on certain Atsumaru series.
+- **Parser & WebView Hardening**: Updates across `atsumaru`, `comix`, `galleryadults`, `html_cms`, `mangathemesia`, `tier2`, and Cloudflare challenge handling.
+- **Cover Grid & Texture Cache**: Improved image decoding, cover grid rendering, and memory management.
+
+---
+
 ## [0.8.3] — 2026-12-13
 
 All-platform release for Linux (Flatpak + Tarball), Windows (Installer + Portable), and macOS (Apple Silicon DMG).
