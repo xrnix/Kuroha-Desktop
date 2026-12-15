@@ -225,6 +225,7 @@ impl BrowseView {
         }
         self.active_mode = mode;
         self.epoch = self.epoch.wrapping_add(1);
+        self.covers.reset();
         self.entries.clear();
         self.loaded_page = 0;
         self.has_more = false;
@@ -647,11 +648,18 @@ impl Render for BrowseView {
                             d.child(pill("open-site", "Open in WebView", false).on_click(
                                 cx.listener(|this, _, _, cx| {
                                     if let Some(s) = &this.active_source {
-                                        crate::challenge::browse(
+                                        let weak = cx.weak_entity();
+                                        crate::challenge::browse_with_retry(
                                             cx,
                                             s.host.clone(),
                                             s.base_url.clone(),
                                             crate::challenge::resolve_browser_ua(String::new()),
+                                            move |cx| {
+                                                let _ = weak.update(cx, |this, cx| {
+                                                    this.errored = false;
+                                                    this.switch_feed(this.active_mode, cx);
+                                                });
+                                            },
                                         );
                                     }
                                 }),
@@ -754,11 +762,20 @@ impl Render for BrowseView {
                 chip_button("open-webview", "WebView", false)
                     .on_click(cx.listener(|this, _, _, cx| {
                         if let Some(s) = &this.active_source {
-                            crate::challenge::browse(
+                            let weak = cx.weak_entity();
+                            crate::challenge::browse_with_retry(
                                 cx,
                                 s.host.clone(),
                                 s.base_url.clone(),
                                 crate::challenge::resolve_browser_ua(String::new()),
+                                move |cx| {
+                                    let _ = weak.update(cx, |this, cx| {
+                                        if this.errored || this.entries.is_empty() {
+                                            this.errored = false;
+                                            this.switch_feed(this.active_mode, cx);
+                                        }
+                                    });
+                                },
                             );
                         }
                     }))
@@ -766,59 +783,28 @@ impl Render for BrowseView {
             );
         }
 
+        let tab_modes_click = self.tab_modes.clone();
         let tab_rail = div()
             .w_full()
-            .border_b_1()
-            .border_color(crate::rgb(CLR_RULE))
+            .pb(u(4.0))
             .flex()
-            .items_end()
+            .items_center()
             .justify_between()
             .gap(u(12.0))
-            .child(
-                div()
-                    .flex()
-                    .items_end()
-                    .gap(u(22.0))
-                    .children(tabs.iter().enumerate().map(|(ix, &(kind, lbl))| {
-                        let active = mode == kind;
-                        div()
-                            .id(("browse-tab", ix))
-                            .cursor_pointer()
-                            .pt(u(4.0))
-                            .pb(u(11.0))
-                            .mb(px(-1.0))
-                            .border_b_2()
-                            .border_color(if active {
-                                crate::rgb(CLR_ACCENT)
-                            } else {
-                                crate::rgba(0x00000000)
-                            })
-                            .text_size(u(13.5))
-                            .font_weight(if active {
-                                FontWeight::SEMIBOLD
-                            } else {
-                                FontWeight::NORMAL
-                            })
-                            .text_color(crate::rgb(if active { CLR_TEXT } else { CLR_MUTED }))
-                            .when(!active, |d| {
-                                d.hover(|s| {
-                                    s.text_color(crate::rgb(CLR_TEXT))
-                                        .border_color(crate::rgb(CLR_LINE))
-                                })
-                            })
-                            .child(lbl)
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                this.mode_tabs.pick(ix);
-                                if kind != FeedKind::Search {
-                                    this.switch_feed(kind, cx);
-                                }
-                            }))
-                    })),
-            )
+            .child(self.mode_tabs.render(
+                "browse-mode-pill",
+                cx.listener(move |this, &ix, _, cx| {
+                    this.mode_tabs.pick(ix);
+                    if let Some(&kind) = tab_modes_click.get(ix) {
+                        if kind != FeedKind::Search {
+                            this.switch_feed(kind, cx);
+                        }
+                    }
+                }),
+            ))
             .when(self.busy && !self.entries.is_empty(), |d| {
                 d.child(
                     div()
-                        .pb(u(10.0))
                         .font_family(crate::fonts::mono())
                         .text_size(u(11.0))
                         .text_color(crate::rgb(CLR_MUTED))
@@ -866,13 +852,20 @@ impl Render for BrowseView {
                                         chip_button("open-site-inline", "WebView", false)
                                             .on_click(cx.listener(|this, _, _, cx| {
                                                 if let Some(s) = &this.active_source {
-                                                    crate::challenge::browse(
+                                                    let weak = cx.weak_entity();
+                                                    crate::challenge::browse_with_retry(
                                                         cx,
                                                         s.host.clone(),
                                                         s.base_url.clone(),
                                                         crate::challenge::resolve_browser_ua(
                                                             String::new(),
                                                         ),
+                                                        move |cx| {
+                                                            let _ = weak.update(cx, |this, cx| {
+                                                                this.errored = false;
+                                                                this.fetch_next_page(cx);
+                                                            });
+                                                        },
                                                     );
                                                 }
                                             })),

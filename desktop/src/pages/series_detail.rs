@@ -364,10 +364,21 @@ impl SeriesDrawer {
             let url = manga["url"].as_str().unwrap_or_default();
             if store.get(&source.id, url).is_some() {
                 store.update(&source.id, &source.name, &manga, cx, |s| {
-                    s.manga = manga.clone();
+                    let mut merged_manga = manga.clone();
+                    if let (Some(old_obj), Some(new_obj)) =
+                        (s.manga.as_object(), merged_manga.as_object_mut())
+                    {
+                        for (k, v) in old_obj {
+                            if k.starts_with("_gd_") && !new_obj.contains_key(k) {
+                                new_obj.insert(k.clone(), v.clone());
+                            }
+                        }
+                    }
+                    s.manga = merged_manga;
                     s.chapters = chapters;
                     s.muted_groups = hidden;
                     s.groups_locked = chosen;
+                    crate::data::gdrive_sync::resolve_synced_chapter_progress(s);
                     f(s);
                 });
             }
@@ -2013,13 +2024,29 @@ impl SeriesDrawer {
                                             .hover(|s| s.bg(crate::rgb(CLR_SURFACE)))
                                             .child("Open in WebView")
                                             .on_click(cx.listener(move |this, _, _, cx| {
-                                                crate::challenge::browse(
+                                                let target = if this.status_note.contains("/@waf/challenge") {
+                                                    if let Some(rest) = web_url.split("://").nth(1) {
+                                                        let host = rest.split('/').next().unwrap_or("");
+                                                        format!("https://{host}/@waf/challenge")
+                                                    } else {
+                                                        web_url.clone()
+                                                    }
+                                                } else {
+                                                    web_url.clone()
+                                                };
+                                                let weak = cx.weak_entity();
+                                                crate::challenge::browse_with_retry(
                                                     cx,
                                                     this.source.host.clone(),
-                                                    web_url.clone(),
+                                                    target,
                                                     crate::challenge::resolve_browser_ua(
                                                         String::new(),
                                                     ),
+                                                    move |cx| {
+                                                        let _ = weak.update(cx, |this, cx| {
+                                                            this.refresh_from_source(cx);
+                                                        });
+                                                    },
                                                 );
                                             })),
                                     )

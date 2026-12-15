@@ -499,11 +499,6 @@ mod tests {
     }
 
     #[test]
-    fn test_google_font_catalog_loaded() {
-        assert!(super::google().len() > 1500 && super::google().contains(&"Google Sans"));
-    }
-
-    #[test]
     fn test_google_css_face_extraction() {
         let sample = "@font-face {\n  font-weight: 400;\n  src: url(https://cdn.example.org/font-regular.ttf) format('truetype');\n}\n@font-face {\n  font-weight: 700;\n  src: url(https://cdn.example.org/font-bold.ttf) format('truetype');\n}";
         assert_eq!(

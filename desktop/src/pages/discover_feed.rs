@@ -3,7 +3,7 @@
 
 use crate::browse::OpenSeries;
 use crate::catalog::chip_button;
-use crate::controls::{InputField, InputSignal};
+use crate::controls::{InputField, InputSignal, SegmentControl};
 use crate::covers::{CARD_COVER_H, CoverSource, CoverStore, TILE_W, cover};
 use crate::images::TextureCache;
 use crate::registry::ExtensionRegistry;
@@ -232,6 +232,7 @@ pub struct DiscoverView {
     covers: CoverStore,
     search: Entity<InputField>,
     tab: ExploreTab,
+    tab_ctrl: SegmentControl,
     filters_open: bool,
     selected_genres: BTreeSet<String>,
     selected_tags: BTreeSet<String>,
@@ -246,7 +247,7 @@ pub struct DiscoverView {
     error_note: Option<String>,
     busy: bool,
     req_epoch: u64,
-    lucky_seed: usize,
+    lucky_busy: bool,
     page_scroll: ScrollHandle,
     _subs: Vec<Subscription>,
 }
@@ -278,6 +279,7 @@ impl DiscoverView {
             covers: CoverStore::default(),
             search,
             tab: ExploreTab::Discover,
+            tab_ctrl: SegmentControl::new(&["Discover", "Top Charts", "Recently Updated"], 0),
             filters_open: false,
             selected_genres: BTreeSet::new(),
             selected_tags: BTreeSet::new(),
@@ -292,7 +294,7 @@ impl DiscoverView {
             error_note: None,
             busy: false,
             req_epoch: 0,
-            lucky_seed: 0,
+            lucky_busy: false,
             page_scroll: ScrollHandle::new(),
             _subs: subs,
         };
@@ -469,14 +471,35 @@ impl DiscoverView {
         }
     }
 
-    fn open_lucky(&mut self, pool: &[CatalogItem], cx: &mut Context<Self>) {
-        if pool.is_empty() {
+    fn open_lucky(&mut self, cx: &mut Context<Self>) {
+        if self.lucky_busy {
             return;
         }
-        let now = crate::store::epoch_ms().unsigned_abs() as usize;
-        self.lucky_seed = self.lucky_seed.wrapping_add(11).wrapping_add(now);
-        let chosen = &pool[self.lucky_seed % pool.len()];
-        self.open_item(chosen, cx);
+        let candidates = surprise_candidates(self.registry.read(cx), self.store.read(cx));
+        if candidates.is_empty() {
+            self.error_note = Some(
+                "No eligible sources available for Surprise me. Enable a source or adjust NSFW settings."
+                    .into(),
+            );
+            cx.notify();
+            return;
+        }
+        self.lucky_busy = true;
+        self.error_note = None;
+        cx.notify();
+
+        cx.spawn(async move |weak, cx| {
+            let result = pick_random_series(candidates).await;
+            let _ = weak.update(cx, |this, cx| {
+                this.lucky_busy = false;
+                match result {
+                    Ok(open) => cx.emit(open),
+                    Err(err) => this.error_note = Some(err),
+                }
+                cx.notify();
+            });
+        })
+        .detach();
     }
 
     fn render_hero(&mut self, item: &CatalogItem, cx: &mut Context<Self>) -> AnyElement {
@@ -1090,7 +1113,6 @@ impl Render for DiscoverView {
             format!("{} titles · Powered by {}", active_items.len(), self.provider_label).into()
         };
 
-        let lucky_pool = active_items.clone();
         let filter_btn_label = if filter_count > 0 {
             format!("Filters · {filter_count}")
         } else {
@@ -1107,12 +1129,16 @@ impl Render for DiscoverView {
                     cx.notify();
                 }))
                 .into_any_element(),
-            chip_button("explore-lucky", "Surprise me", false)
-                .when(lucky_pool.is_empty(), |d| d.opacity(0.45))
-                .when(!lucky_pool.is_empty(), |d| {
-                    d.on_click(cx.listener(move |this, _, _, cx| this.open_lucky(&lucky_pool, cx)))
-                })
-                .into_any_element(),
+            chip_button(
+                "explore-lucky",
+                if self.lucky_busy { "Picking…" } else { "Surprise me" },
+                self.lucky_busy,
+            )
+            .when(self.lucky_busy, |d| d.opacity(0.65))
+            .when(!self.lucky_busy, |d| {
+                d.on_click(cx.listener(|this, _, _, cx| this.open_lucky(cx)))
+            })
+            .into_any_element(),
             chip_button(
                 "explore-refresh",
                 if self.busy { "Loading…" } else { "Refresh" },
@@ -1122,36 +1148,31 @@ impl Render for DiscoverView {
             .into_any_element(),
         ];
 
-        let exp_tab = |id: &'static str, label: &'static str, target: ExploreTab| {
-            let active = self.tab == target;
-            div()
-                .id(id)
-                .cursor_pointer()
-                .pt(u(4.0))
-                .pb(u(11.0))
-                .mb(px(-1.0))
-                .border_b_2()
-                .border_color(if active {
-                    crate::rgb(CLR_ACCENT)
-                } else {
-                    crate::rgba(0x00000000)
-                })
-                .text_size(u(13.5))
-                .font_weight(if active {
-                    FontWeight::SEMIBOLD
-                } else {
-                    FontWeight::NORMAL
-                })
-                .text_color(crate::rgb(if active { CLR_TEXT } else { CLR_MUTED }))
-                .when(!active, |d| {
-                    d.hover(|s| {
-                        s.text_color(crate::rgb(CLR_TEXT))
-                            .border_color(crate::rgb(CLR_LINE))
-                    })
-                })
-                .child(label)
-                .on_click(cx.listener(move |this, _, _, cx| {
+        let active_tab_ix = match self.tab {
+            ExploreTab::Discover => 0,
+            ExploreTab::TopCharts => 1,
+            ExploreTab::Updated => 2,
+        };
+        self.tab_ctrl.pick(active_tab_ix);
+
+        let mode_bar = div()
+            .w_full()
+            .pb(u(4.0))
+            .flex()
+            .flex_wrap()
+            .items_center()
+            .justify_between()
+            .gap(u(12.0))
+            .child(self.tab_ctrl.render(
+                "explore-tab-pill",
+                cx.listener(|this, &ix, _, cx| {
+                    let target = match ix {
+                        1 => ExploreTab::TopCharts,
+                        2 => ExploreTab::Updated,
+                        _ => ExploreTab::Discover,
+                    };
                     this.tab = target;
+                    this.tab_ctrl.pick(ix);
                     let empty = match target {
                         ExploreTab::Discover => this.discover_items.is_empty(),
                         ExploreTab::TopCharts => this.chart_items.is_empty(),
@@ -1162,31 +1183,11 @@ impl Render for DiscoverView {
                     } else {
                         cx.notify();
                     }
-                }))
-        };
-
-        let mode_bar = div()
-            .w_full()
-            .border_b_1()
-            .border_color(crate::rgb(CLR_RULE))
-            .flex()
-            .flex_wrap()
-            .items_end()
-            .justify_between()
-            .gap(u(12.0))
-            .child(
-                div()
-                    .flex()
-                    .items_end()
-                    .gap(u(22.0))
-                    .child(exp_tab("exp-tab-disc", "Discover", ExploreTab::Discover))
-                    .child(exp_tab("exp-tab-charts", "Top Charts", ExploreTab::TopCharts))
-                    .child(exp_tab("exp-tab-upd", "Recently Updated", ExploreTab::Updated)),
-            )
+                }),
+            ))
             .when(filter_count > 0, |d| {
                 d.child(
-                    div().pb(u(6.0)).child(
-                        chip_button("exp-quick-clear", "Clear filters", false).on_click(
+                    chip_button("exp-quick-clear", "Clear filters", false).on_click(
                             cx.listener(|this, _, _, cx| {
                                 this.selected_genres.clear();
                                 this.selected_tags.clear();
@@ -1197,7 +1198,6 @@ impl Render for DiscoverView {
                                 this.fetch_active_tab(false, cx);
                             }),
                         ),
-                    ),
                 )
             });
 
@@ -1842,4 +1842,103 @@ fn fetch_mangadex(q: &FetchQuery) -> Result<Vec<CatalogItem>, String> {
         });
     }
     Ok(out)
+}
+
+pub(crate) fn rand_u64() -> u64 {
+    let mut buf = [0u8; 8];
+    if getrandom::fill(&mut buf).is_ok() {
+        u64::from_le_bytes(buf)
+    } else {
+        crate::store::epoch_ms().unsigned_abs()
+    }
+}
+
+pub(crate) fn is_source_nsfw(
+    registry: &ExtensionRegistry,
+    store: &LibraryStore,
+    source_id: &str,
+) -> bool {
+    if store.prefs().nsfw_sources.iter().any(|id| id == source_id) {
+        return true;
+    }
+    if let Some(index) = &registry.index {
+        return index
+            .iter()
+            .any(|ext| ext.nsfw && ext.origin_ids.iter().any(|id| id == source_id));
+    }
+    false
+}
+
+pub(crate) fn surprise_candidates(
+    registry: &ExtensionRegistry,
+    store: &LibraryStore,
+) -> Vec<crate::SourceHandle> {
+    let allow_nsfw = store.prefs().surprise_nsfw && !store.prefs().nsfw.all;
+    registry
+        .browsable(store)
+        .into_iter()
+        .filter(|s| allow_nsfw || !is_source_nsfw(registry, store, &s.id))
+        .filter_map(|s| registry.source(&s.id))
+        .collect()
+}
+
+pub(crate) async fn pick_random_series(
+    mut candidates: Vec<crate::SourceHandle>,
+) -> Result<OpenSeries, String> {
+    if candidates.is_empty() {
+        return Err("No eligible sources available for Surprise me.".into());
+    }
+    // Fisher-Yates shuffle for unbiased random source selection.
+    for i in (1..candidates.len()).rev() {
+        let j = (rand_u64() as usize) % (i + 1);
+        candidates.swap(i, j);
+    }
+
+    let mut last_err = String::new();
+    for source in candidates.into_iter().take(4) {
+        let initial_page = ((rand_u64() % 2) + 1) as u32;
+        let pages_to_try = if initial_page == 2 { [2, 1] } else { [1, 2] };
+        for page in pages_to_try {
+            match source
+                .host
+                .call(
+                    "popular",
+                    serde_json::json!({ "source": source.id, "page": page }),
+                )
+                .await
+            {
+                Ok(payload) => {
+                    let mangas: Vec<serde_json::Value> = payload["mangas"]
+                        .as_array()
+                        .into_iter()
+                        .flatten()
+                        .filter(|m| {
+                            m["url"].as_str().is_some_and(|u| !u.is_empty())
+                                && m["title"].as_str().is_some_and(|t| !t.is_empty())
+                        })
+                        .cloned()
+                        .collect();
+                    if !mangas.is_empty() {
+                        let pick = (rand_u64() as usize) % mangas.len();
+                        return Ok(OpenSeries {
+                            source,
+                            manga: mangas[pick].clone(),
+                        });
+                    }
+                }
+                Err(err) => {
+                    last_err = format!("{}: {err}", source.name);
+                    if page == 1 {
+                        break;
+                    }
+                }
+            }
+        }
+    }
+
+    if last_err.is_empty() {
+        Err("Could not pick a random series from your sources right now.".into())
+    } else {
+        Err(format!("Surprise me failed ({last_err}). Try again."))
+    }
 }

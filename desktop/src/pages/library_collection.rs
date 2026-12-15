@@ -4,7 +4,7 @@
 
 use crate::browse::OpenSeries;
 use crate::catalog::chip_button;
-use crate::controls::{InputField, InputSignal};
+use crate::controls::{InputField, InputSignal, SegmentControl};
 use crate::covers::{CARD_COVER_H, CoverSource, CoverStore, TILE_W, cover};
 use crate::images::TextureCache;
 use crate::registry::ExtensionRegistry;
@@ -93,6 +93,7 @@ pub struct LibraryCollectionView {
     new_cat_input: Entity<InputField>,
     rename_cat_input: Entity<InputField>,
     active_tab: CategoryTab,
+    tab_ctrl: SegmentControl,
     tracker_status: &'static str,
     reading_filter: ReadingFilter,
     selected_genres: BTreeSet<String>,
@@ -150,6 +151,7 @@ impl LibraryCollectionView {
             new_cat_input,
             rename_cat_input,
             active_tab: CategoryTab::All,
+            tab_ctrl: SegmentControl::new(&["All"], 0),
             tracker_status: "All",
             reading_filter: ReadingFilter::Any,
             selected_genres: BTreeSet::new(),
@@ -1493,85 +1495,55 @@ impl Render for LibraryCollectionView {
                 .into_any_element(),
         ];
 
-        // Editorial underline tab rail (primary collection tabs left, smart views right)
-        let mut primary_tabs: Vec<AnyElement> = Vec::new();
-        primary_tabs.push(
-            editorial_tab(
-                "lib-cat-all",
-                "All",
-                count_for(CategoryTab::All),
-                self.active_tab == CategoryTab::All,
-            )
-            .on_click(cx.listener(|this, _, _, cx| {
-                this.active_tab = CategoryTab::All;
-                cx.notify();
-            }))
-            .into_any_element(),
-        );
+        // Pill segmented toggle bar across all Library categories & smart views
+        let mut tab_specs: Vec<(CategoryTab, String)> = Vec::new();
+        let fmt_tab = |label: &str, cnt: usize| {
+            if cnt > 0 {
+                format!("{label} · {cnt}")
+            } else {
+                label.to_string()
+            }
+        };
+        tab_specs.push((CategoryTab::All, fmt_tab("All", count_for(CategoryTab::All))));
         for cat in shelves.iter().filter(|c| !c.is_hidden_in_library()) {
             let tab = CategoryTab::Custom(cat.order);
-            let cnt = count_for(tab);
-            primary_tabs.push(
-                editorial_tab(
-                    SharedString::from(format!("lib-cat-cust-{}", cat.order)),
-                    cat.name.clone(),
-                    cnt,
-                    self.active_tab == tab,
-                )
-                .on_click(cx.listener(move |this, _, _, cx| {
-                    this.active_tab = tab;
-                    cx.notify();
-                }))
-                .into_any_element(),
-            );
+            tab_specs.push((tab, fmt_tab(&cat.name, count_for(tab))));
+        }
+        for (tab, label) in [
+            (CategoryTab::ReadLater, "Read Later"),
+            (CategoryTab::OnDevice, "On Device"),
+            (CategoryTab::Bookmarks, "Bookmarks"),
+            (CategoryTab::Tracking, "Tracking"),
+        ] {
+            tab_specs.push((tab, fmt_tab(label, count_for(tab))));
         }
 
-        let mut smart_tabs: Vec<AnyElement> = Vec::new();
-        for (id, tab, label) in [
-            ("lib-cat-later", CategoryTab::ReadLater, "Read Later"),
-            ("lib-cat-device", CategoryTab::OnDevice, "On Device"),
-            ("lib-cat-bm", CategoryTab::Bookmarks, "Bookmarks"),
-            ("lib-cat-track", CategoryTab::Tracking, "Tracking"),
-        ] {
-            let cnt = count_for(tab);
-            smart_tabs.push(
-                editorial_tab(id, label, cnt, self.active_tab == tab)
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        this.active_tab = tab;
-                        cx.notify();
-                    }))
-                    .into_any_element(),
-            );
-        }
+        let label_refs: Vec<&str> = tab_specs.iter().map(|(_, s)| s.as_str()).collect();
+        let active_ix = tab_specs
+            .iter()
+            .position(|(t, _)| *t == self.active_tab)
+            .unwrap_or(0);
+        self.tab_ctrl.set(&label_refs, active_ix);
+        let tab_targets: Vec<CategoryTab> = tab_specs.iter().map(|(t, _)| *t).collect();
 
         let category_bar = div()
+            .id("library-cat-scroll")
             .w_full()
-            .border_b_1()
-            .border_color(crate::rgb(CLR_RULE))
+            .py(u(2.0))
+            .pb(u(4.0))
+            .overflow_x_scroll()
             .flex()
-            .flex_wrap()
-            .items_end()
-            .justify_between()
-            .gap_x(u(24.0))
-            .gap_y(u(6.0))
-            .child(
-                div()
-                    .flex()
-                    .flex_wrap()
-                    .items_end()
-                    .gap_x(u(22.0))
-                    .gap_y(u(4.0))
-                    .children(primary_tabs),
-            )
-            .child(
-                div()
-                    .flex()
-                    .flex_wrap()
-                    .items_end()
-                    .gap_x(u(20.0))
-                    .gap_y(u(4.0))
-                    .children(smart_tabs),
-            );
+            .items_center()
+            .child(self.tab_ctrl.render(
+                "library-cat-pill",
+                cx.listener(move |this, &ix, _, cx| {
+                    if let Some(&tab) = tab_targets.get(ix) {
+                        this.active_tab = tab;
+                        this.tab_ctrl.pick(ix);
+                        cx.notify();
+                    }
+                }),
+            ));
 
         // Tracker status sub-bar when Tracking category is active
         let tracker_bar = (self.active_tab == CategoryTab::Tracking).then(|| {

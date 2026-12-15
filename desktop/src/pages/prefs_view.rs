@@ -2,17 +2,18 @@
 
 use crate::catalog::chip_button;
 use crate::controls::{InputSignal, InputField};
-use crate::store::{ContentArea, NsfwFilter, AppPrefs, LibraryStore, SyncState};
+use crate::store::{AppPrefs, LibraryStore, SyncState};
 use crate::{
     CLR_ACCENT, CLR_ACCENT_FG, CLR_BG, CLR_FAINT, CLR_HOVER, CLR_LINE, CLR_MUTED, CLR_RULE,
     CLR_SURFACE, CLR_TEXT, fonts, u,
 };
 use gpui::{
     AnimationExt as _,
-    AnyElement, App, AppContext, Context, Entity, FontWeight, InteractiveElement, IntoElement,
-    ParentElement, Render, SharedString, StatefulInteractiveElement, Styled, Window, div,
-    prelude::FluentBuilder,
+    AnyElement, App, AppContext, BoxShadow, Context, Entity, FontWeight, InteractiveElement,
+    IntoElement, ParentElement, Render, SharedString, StatefulInteractiveElement, Styled, Window,
+    div, hsla, point, prelude::FluentBuilder,
 };
+use std::time::{Duration, Instant};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum SettingsTab {
@@ -48,10 +49,10 @@ pub struct PreferencesView {
     explore_reset: bool,
     sync_host: Entity<InputField>,
     sync_key: Entity<InputField>,
-    gdrive_client_id_input: Entity<InputField>,
-    gdrive_client_secret_input: Entity<InputField>,
     gdrive_auth_busy: bool,
     gdrive_msg: String,
+    gdrive_freq_open: bool,
+    gdrive_freq_closed_at: Option<Instant>,
     solver_input: Entity<InputField>,
     discord_app_input: Entity<InputField>,
     category_input: Entity<InputField>,
@@ -131,32 +132,6 @@ impl PreferencesView {
 
 
 
-        let gdrive_cid = store.read(cx).prefs().gdrive_client_id.clone();
-        let gdrive_client_id_input = make_input(
-            "Google Desktop OAuth Client ID (same project as Kuroha Android)",
-            &gdrive_cid,
-            cx,
-        );
-        cx.observe(&gdrive_client_id_input, |this, input, cx| {
-            let val = input.read(cx).text.trim().to_string();
-            this.store.update(cx, |s, cx| {
-                s.mutate_prefs(cx, |p| p.gdrive_client_id = val.clone());
-            });
-        })
-        .detach();
-
-        let gdrive_csec = store.read(cx).prefs().gdrive_client_secret.clone();
-        let gdrive_client_secret_input =
-            make_input("Client Secret (optional for Desktop OAuth)", &gdrive_csec, cx);
-        gdrive_client_secret_input.update(cx, |i, _| i.secret = true);
-        cx.observe(&gdrive_client_secret_input, |this, input, cx| {
-            let val = input.read(cx).text.trim().to_string();
-            this.store.update(cx, |s, cx| {
-                s.mutate_prefs(cx, |p| p.gdrive_client_secret = val.clone());
-            });
-        })
-        .detach();
-
         Self {
             store,
             registry,
@@ -168,10 +143,10 @@ impl PreferencesView {
             explore_reset: false,
             sync_host,
             sync_key,
-            gdrive_client_id_input,
-            gdrive_client_secret_input,
             gdrive_auth_busy: false,
             gdrive_msg: String::new(),
+            gdrive_freq_open: false,
+            gdrive_freq_closed_at: None,
             solver_input,
             discord_app_input,
             category_input,
@@ -199,15 +174,15 @@ impl PreferencesView {
         if self.gdrive_auth_busy {
             return;
         }
-        let cid = self.gdrive_client_id_input.read(cx).text.trim().to_string();
-        let csec = self.gdrive_client_secret_input.read(cx).text.trim().to_string();
-        let data_dir = self.store.read(cx).data_dir();
-        self.store.update(cx, |s, cx| {
-            s.mutate_prefs(cx, |p| {
-                p.gdrive_client_id = cid.clone();
-                p.gdrive_client_secret = csec.clone();
-            });
-        });
+        let (cid, csec, data_dir) = {
+            let s = self.store.read(cx);
+            let p = s.prefs();
+            (
+                p.gdrive_client_id.clone(),
+                p.gdrive_client_secret.clone(),
+                s.data_dir(),
+            )
+        };
         self.gdrive_auth_busy = true;
         self.gdrive_msg = "Opening Google sign-in in your browser…".into();
         cx.notify();
@@ -230,9 +205,12 @@ impl PreferencesView {
                                     p.gdrive_merged_md5s.clear();
                                 }
                                 p.gdrive_email = auth.email;
+                                if p.gdrive_auto_sync_mins == 0 {
+                                    p.gdrive_auto_sync_mins = 5;
+                                }
                             });
                         });
-                        this.trigger_gdrive_sync(cx);
+                        this.trigger_gdrive_sync(true, cx);
                     }
                     Err(e) => {
                         this.gdrive_msg = e;
@@ -244,9 +222,10 @@ impl PreferencesView {
         .detach();
     }
 
-    fn trigger_gdrive_sync(&mut self, cx: &mut Context<Self>) {
-        let Some((cid, csec, dev, flags, md5s, entries, cats, dir)) =
-            self.store.update(cx, |s, cx| s.prepare_gdrive_sync(cx))
+    fn trigger_gdrive_sync(&mut self, force_full_merge: bool, cx: &mut Context<Self>) {
+        let Some(input) = self
+            .store
+            .update(cx, |s, cx| s.prepare_gdrive_sync(force_full_merge, cx))
         else {
             return;
         };
@@ -256,7 +235,20 @@ impl PreferencesView {
                 .background_executor()
                 .spawn(async move {
                     crate::data::gdrive_sync::perform_sync(
-                        &cid, &csec, &dev, &flags, &md5s, &entries, &cats, &dir,
+                        &input.client_id,
+                        &input.client_secret,
+                        &input.device_id,
+                        &input.flags,
+                        &input.merged_md5s,
+                        &input.last_upload_hash,
+                        &input.entries,
+                        &input.categories,
+                        &input.enabled_sources,
+                        &input.tombstones,
+                        &input.source_catalog,
+                        input.prefer_rust,
+                        input.force_full_merge,
+                        &input.data_dir,
                     )
                 })
                 .await;
@@ -281,7 +273,9 @@ impl PreferencesView {
             s.mutate_prefs(cx, |p| {
                 p.gdrive_email.clear();
                 p.gdrive_last_sync = 0;
+                p.gdrive_last_upload_hash.clear();
                 p.gdrive_merged_md5s.clear();
+                p.gdrive_tombstones.clear();
             });
         });
         self.gdrive_msg = "Signed out of Google Drive.".into();
@@ -320,6 +314,8 @@ impl PreferencesView {
                             s.gdrive_status = SyncState::Idle;
                             s.mutate_prefs(cx, |p| {
                                 p.gdrive_merged_md5s.clear();
+                                p.gdrive_last_upload_hash.clear();
+                                p.gdrive_tombstones.clear();
                                 p.gdrive_last_sync = 0;
                             });
                         });
@@ -1006,9 +1002,15 @@ impl PreferencesView {
     }
 
     fn render_privacy_pane(&self, cx: &mut Context<Self>) -> AnyElement {
-        let (nsfw, discord_skip_nsfw, incognito_nsfw, incognito_all) = {
+        let (nsfw, discord_skip_nsfw, surprise_nsfw, incognito_nsfw, incognito_all) = {
             let p = self.store.read(cx).prefs();
-            (p.nsfw, !p.discord_allow_nsfw, p.incognito_nsfw, p.incognito_mode)
+            (
+                p.nsfw,
+                !p.discord_allow_nsfw,
+                p.surprise_nsfw,
+                p.incognito_nsfw,
+                p.incognito_mode,
+            )
         };
         let (lib_cnt, read_cnt, hist_cnt, shelf_cnt) = self.store.read(cx).reading_stats();
         let st_incog_all = self.store.clone();
@@ -1090,6 +1092,22 @@ impl PreferencesView {
             });
         });
 
+        let store_for_surprise_nsfw = self.store.clone();
+        let surprise_nsfw_row = prefs_toggle_row(
+            "nsfw-surprise",
+            "Include NSFW in Surprise me",
+            "Allow 18+ sources when picking a random series with Surprise me.",
+            surprise_nsfw,
+            false,
+            false,
+            true,
+        )
+        .on_click(move |_, _, cx| {
+            store_for_surprise_nsfw.update(cx, |s, cx| {
+                s.mutate_prefs(cx, |p| p.surprise_nsfw = !p.surprise_nsfw);
+            });
+        });
+
         let st_nsfw = self.store.clone();
         let nsfw_all_row = prefs_toggle_row(
             "nsfw-all",
@@ -1110,7 +1128,8 @@ impl PreferencesView {
             .flex_col()
             .child(nsfw_all_row)
             .child(incognito_row)
-            .child(discord_nsfw_row);
+            .child(discord_nsfw_row)
+            .child(surprise_nsfw_row);
 
         let nsfw_note = div()
             .pt(u(10.0))
@@ -1646,7 +1665,7 @@ impl PreferencesView {
             )
             .child(div().flex_none().w(u(280.0)).child(self.discord_app_input.clone()));
 
-        let (gd_email, gd_auto, gd_fav, gd_hist, gd_cat, gd_bm) = {
+        let (gd_email, gd_auto, gd_fav, gd_hist, gd_cat, gd_bm, gd_track, gd_src) = {
             let p = self.store.read(cx).prefs();
             (
                 p.gdrive_email.clone(),
@@ -1655,6 +1674,8 @@ impl PreferencesView {
                 p.gdrive_sync_history,
                 p.gdrive_sync_categories,
                 p.gdrive_sync_bookmarks,
+                p.gdrive_sync_tracking,
+                p.gdrive_sync_sources,
             )
         };
         let gd_signed_in = !gd_email.is_empty();
@@ -1683,21 +1704,155 @@ impl PreferencesView {
             self.store.read(cx).gdrive_note.clone()
         };
 
-        let gd_auto_chips = [
-            (0u32, "Manual"),
-            (1, "On startup"),
-            (15, "15 min"),
-            (60, "Hourly"),
-        ]
-        .map(|(mins, label)| {
-            let st = self.store.clone();
-            chip_button(("gd-auto", mins as usize), label, gd_auto == mins).on_click(
-                move |_, _, cx| {
-                    st.update(cx, |s, cx| {
-                        s.mutate_prefs(cx, |p| p.gdrive_auto_sync_mins = mins);
-                    });
-                },
+        const GD_FREQ_OPTIONS: [(u32, &str, &str); 5] = [
+            (0, "Manual", "Only when you click Sync now"),
+            (1, "On change", "Syncs shortly after reading or edits"),
+            (5, "Every 5 minutes", "Background check every 5 min"),
+            (15, "Every 15 minutes", "Background check every 15 min"),
+            (60, "Hourly", "Background check once per hour"),
+        ];
+        let gd_freq_label = GD_FREQ_OPTIONS
+            .iter()
+            .find(|(m, _, _)| *m == gd_auto)
+            .map(|(_, l, _)| *l)
+            .unwrap_or("Custom");
+
+        let gd_freq_open = self.gdrive_freq_open;
+        let gd_freq_trigger = div()
+            .id("gd-freq-trigger")
+            .h(u(32.0))
+            .px(u(12.0))
+            .rounded(u(8.0))
+            .bg(crate::rgb(if gd_freq_open { CLR_HOVER } else { CLR_BG }))
+            .border_1()
+            .border_color(crate::rgb(if gd_freq_open { CLR_ACCENT } else { CLR_LINE }))
+            .flex()
+            .items_center()
+            .gap(u(8.0))
+            .cursor_pointer()
+            .hover(|s| s.bg(crate::rgb(CLR_HOVER)).border_color(crate::rgb(CLR_MUTED)))
+            .child(
+                div()
+                    .text_size(u(13.0))
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(crate::rgb(CLR_TEXT))
+                    .child(gd_freq_label),
             )
+            .child(
+                gpui::svg()
+                    .path("icons/chevron.svg")
+                    .flex_none()
+                    .size(u(13.0))
+                    .text_color(crate::rgb(CLR_MUTED))
+                    .with_transformation(gpui::Transformation::rotate(gpui::radians(
+                        if gd_freq_open {
+                            std::f32::consts::FRAC_PI_2
+                        } else {
+                            -std::f32::consts::FRAC_PI_2
+                        },
+                    ))),
+            )
+            .on_click(cx.listener(|this, _, _, cx| {
+                let recently_closed = this
+                    .gdrive_freq_closed_at
+                    .is_some_and(|t| t.elapsed() < Duration::from_millis(200));
+                if this.gdrive_freq_open {
+                    this.gdrive_freq_open = false;
+                    this.gdrive_freq_closed_at = Some(Instant::now());
+                } else if !recently_closed {
+                    this.gdrive_freq_open = true;
+                }
+                cx.notify();
+            }));
+
+        let gd_freq_menu = div()
+            .id("gd-freq-menu")
+            .w(u(252.0))
+            .p(u(4.0))
+            .rounded(u(10.0))
+            .bg(crate::rgb(CLR_SURFACE))
+            .border_1()
+            .border_color(crate::rgb(CLR_LINE))
+            .shadow(vec![BoxShadow {
+                color: hsla(0.0, 0.0, 0.0, 0.45),
+                offset: point(u(0.0), u(8.0)),
+                blur_radius: u(24.0),
+                spread_radius: u(0.0),
+                inset: false,
+            }])
+            .flex()
+            .flex_col()
+            .gap(u(2.0))
+            .children(GD_FREQ_OPTIONS.into_iter().map(|(mins, label, hint)| {
+                let active = gd_auto == mins;
+                div()
+                    .id(("gd-auto", mins as usize))
+                    .px(u(10.0))
+                    .py(u(7.0))
+                    .rounded(u(6.0))
+                    .cursor_pointer()
+                    .when(active, |d| d.bg(crate::rgb(CLR_HOVER)))
+                    .hover(|s| s.bg(crate::rgb(CLR_HOVER)))
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap(u(8.0))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .flex()
+                            .flex_col()
+                            .gap(u(1.0))
+                            .child(
+                                div()
+                                    .text_size(u(13.0))
+                                    .font_weight(if active {
+                                        FontWeight::SEMIBOLD
+                                    } else {
+                                        FontWeight::MEDIUM
+                                    })
+                                    .text_color(crate::rgb(if active {
+                                        CLR_ACCENT_FG
+                                    } else {
+                                        CLR_TEXT
+                                    }))
+                                    .child(label),
+                            )
+                            .child(
+                                div()
+                                    .text_size(u(11.0))
+                                    .text_color(crate::rgb(CLR_MUTED))
+                                    .child(hint),
+                            ),
+                    )
+                    .when(active, |d| {
+                        d.child(
+                            div()
+                                .flex_none()
+                                .text_size(u(12.0))
+                                .font_weight(FontWeight::BOLD)
+                                .text_color(crate::rgb(CLR_ACCENT_FG))
+                                .child("✓"),
+                        )
+                    })
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.store.update(cx, |s, cx| {
+                            s.mutate_prefs(cx, |p| p.gdrive_auto_sync_mins = mins);
+                        });
+                        this.gdrive_freq_open = false;
+                        this.gdrive_freq_closed_at = Some(Instant::now());
+                        cx.notify();
+                    }))
+            }))
+            .on_mouse_down_out(cx.listener(|this, _, _, cx| {
+                this.gdrive_freq_open = false;
+                this.gdrive_freq_closed_at = Some(Instant::now());
+                cx.notify();
+            }));
+
+        let gd_freq_picker = div().relative().child(gd_freq_trigger).when(gd_freq_open, |d| {
+            d.child(gpui::deferred(gd_freq_menu.absolute().top(u(38.0)).right_0()).with_priority(2))
         });
 
         let gd_content_chips = [
@@ -1705,6 +1860,8 @@ impl PreferencesView {
             ("gd-hist", "History", gd_hist, 1usize),
             ("gd-cat", "Categories", gd_cat, 2usize),
             ("gd-bm", "Bookmarks", gd_bm, 3usize),
+            ("gd-track", "Tracking", gd_track, 4usize),
+            ("gd-src", "Sources", gd_src, 5usize),
         ]
         .map(|(id, label, active, idx)| {
             let st = self.store.clone();
@@ -1714,7 +1871,9 @@ impl PreferencesView {
                         0 => p.gdrive_sync_favourites = !p.gdrive_sync_favourites,
                         1 => p.gdrive_sync_history = !p.gdrive_sync_history,
                         2 => p.gdrive_sync_categories = !p.gdrive_sync_categories,
-                        _ => p.gdrive_sync_bookmarks = !p.gdrive_sync_bookmarks,
+                        3 => p.gdrive_sync_bookmarks = !p.gdrive_sync_bookmarks,
+                        4 => p.gdrive_sync_tracking = !p.gdrive_sync_tracking,
+                        _ => p.gdrive_sync_sources = !p.gdrive_sync_sources,
                     });
                 });
             })
@@ -1784,7 +1943,7 @@ impl PreferencesView {
                                 d.child(
                                     chip_button("gd-sync-now", "Sync now", true).on_click(
                                         cx.listener(|this, _, _, cx| {
-                                            this.trigger_gdrive_sync(cx);
+                                            this.trigger_gdrive_sync(true, cx);
                                         }),
                                     ),
                                 )
@@ -1809,14 +1968,6 @@ impl PreferencesView {
                 div()
                     .flex()
                     .items_center()
-                    .gap(u(10.0))
-                    .child(div().flex_1().min_w_0().child(self.gdrive_client_id_input.clone()))
-                    .child(div().w(u(240.0)).child(self.gdrive_client_secret_input.clone())),
-            )
-            .child(
-                div()
-                    .flex()
-                    .items_center()
                     .justify_between()
                     .gap_4()
                     .child(
@@ -1825,7 +1976,15 @@ impl PreferencesView {
                             .text_color(crate::rgb(CLR_MUTED))
                             .child("Sync content"),
                     )
-                    .child(div().flex().items_center().gap(u(6.0)).children(gd_content_chips)),
+                    .child(
+                        div()
+                            .flex()
+                            .flex_wrap()
+                            .justify_end()
+                            .items_center()
+                            .gap(u(6.0))
+                            .children(gd_content_chips),
+                    ),
             )
             .child(
                 div()
@@ -1837,9 +1996,9 @@ impl PreferencesView {
                         div()
                             .text_size(u(13.0))
                             .text_color(crate::rgb(CLR_MUTED))
-                            .child("Auto-sync"),
+                            .child("Sync frequency"),
                     )
-                    .child(div().flex().items_center().gap(u(6.0)).children(gd_auto_chips)),
+                    .child(gd_freq_picker),
             )
             .when(!gd_note.is_empty(), |d| {
                 d.child(

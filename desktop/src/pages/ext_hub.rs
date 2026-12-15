@@ -1,6 +1,6 @@
 //! Extension catalog, multi-select filter studio, and repository manager.
 
-use crate::controls::{InputField, InputSignal};
+use crate::controls::{InputField, InputSignal, SegmentControl};
 use crate::covers::{CoverSource, CoverStore};
 use crate::extensions::{self, ExtBundle};
 use crate::images::TextureCache;
@@ -67,6 +67,7 @@ pub struct ExtensionCatalog {
     pub search: Entity<InputField>,
     repo_input: Entity<InputField>,
     active_tab: ExtTab,
+    engine_ctrl: SegmentControl,
     lang_filters: BTreeSet<String>,
     content_filter: ContentFilter,
     icons: CoverStore,
@@ -124,6 +125,7 @@ impl ExtensionCatalog {
             search,
             repo_input,
             active_tab: ExtTab::Browse,
+            engine_ctrl: SegmentControl::new(&["Kuroha Rust", "Android (JVM)", "Both"], 0),
             lang_filters: BTreeSet::new(),
             content_filter: ContentFilter::default(),
             icons: CoverStore::default(),
@@ -910,34 +912,31 @@ impl ExtensionCatalog {
                                     .child(engine_desc),
                             ),
                     )
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap(u(6.0))
-                            .children([
-                                (SourceEngineMode::RustOnly, "Kuroha Rust"),
-                                (SourceEngineMode::JvmOnly, "Android (JVM)"),
-                                (SourceEngineMode::Both, "Both"),
-                            ]
-                            .into_iter()
-                            .map(|(mode, label)| {
-                                let active = engine_mode == mode;
-                                chip_button(
-                                    SharedString::from(format!("engine-mode-{label}")),
-                                    label,
-                                    active,
-                                )
-                                .on_click(cx.listener(move |this, _, _, cx| {
-                                    this.store.update(cx, |s, cx| {
-                                        s.mutate_prefs(cx, |p| p.source_engine = mode);
-                                    });
-                                    this.registry
-                                        .update(cx, |r, cx| r.apply_engine_mode(mode, cx));
-                                    cx.notify();
-                                }))
-                            })),
-                    ),
+                    .child({
+                        let engine_ix = match engine_mode {
+                            SourceEngineMode::RustOnly => 0,
+                            SourceEngineMode::JvmOnly => 1,
+                            SourceEngineMode::Both => 2,
+                        };
+                        self.engine_ctrl.pick(engine_ix);
+                        self.engine_ctrl.render(
+                            "ext-engine-pill",
+                            cx.listener(|this, &ix, _, cx| {
+                                let mode = match ix {
+                                    1 => SourceEngineMode::JvmOnly,
+                                    2 => SourceEngineMode::Both,
+                                    _ => SourceEngineMode::RustOnly,
+                                };
+                                this.engine_ctrl.pick(ix);
+                                this.store.update(cx, |s, cx| {
+                                    s.mutate_prefs(cx, |p| p.source_engine = mode);
+                                });
+                                this.registry
+                                    .update(cx, |r, cx| r.apply_engine_mode(mode, cx));
+                                cx.notify();
+                            }),
+                        )
+                    }),
             );
 
         let repo_rows: Vec<AnyElement> = repos

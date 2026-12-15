@@ -3,7 +3,7 @@
 mod segmented_ctrl {
 //! Animated segmented pill control with sliding active highlight.
 
-use crate::{CLR_ACCENT_FG, CLR_BG, CLR_HOVER, CLR_LINE, CLR_MUTED, CLR_RULE, CLR_TEXT, u};
+use crate::{CLR_BG, CLR_LINE, CLR_MUTED, CLR_SURFACE, CLR_TEXT, u};
 use gpui::{
     Animation, AnimationExt, App, FontWeight, InteractiveElement, IntoElement, ParentElement,
     SharedString, StatefulInteractiveElement, Styled, Window, div, prelude::FluentBuilder, px,
@@ -72,10 +72,8 @@ impl SegmentControl {
                 .absolute()
                 .top_0()
                 .bottom_0()
-                .rounded(u(5.0))
-                .bg(crate::rgb(CLR_HOVER))
-                .border_1()
-                .border_color(crate::rgb(CLR_LINE))
+                .rounded_full()
+                .bg(crate::rgb(CLR_TEXT))
                 .shadow_sm()
                 .with_animation(
                     SharedString::from(format!("{id}-slide-{}", self.epoch)),
@@ -103,20 +101,19 @@ impl SegmentControl {
             let cb = on_pick.clone();
             let base = div()
                 .id(SharedString::from(format!("{id}-option-{ix}")))
-                .h(u(28.0))
-                .px(u(12.0))
-                .rounded(u(5.0))
+                .h(u(32.0))
+                .px(u(16.0))
+                .rounded_full()
                 .flex()
                 .items_center()
                 .flex_none()
-                .text_size(u(13.0))
+                .text_size(u(13.5))
                 .cursor_pointer()
                 .when(active, |d| d.font_weight(FontWeight::SEMIBOLD))
+                .when(!active, |d| d.font_weight(FontWeight::MEDIUM))
                 .when(active && !ready, |d| {
-                    d.bg(crate::rgb(CLR_HOVER))
-                        .border_1()
-                        .border_color(crate::rgb(CLR_LINE))
-                        .text_color(crate::rgb(CLR_ACCENT_FG))
+                    d.bg(crate::rgb(CLR_TEXT))
+                        .text_color(crate::rgb(CLR_BG))
                 })
                 .when(!active, |d| {
                     d.text_color(crate::rgb(CLR_MUTED))
@@ -135,7 +132,7 @@ impl SegmentControl {
                             let (left, width) = track_fn(t);
                             let mid = x + w * 0.5;
                             let color = if (mid > left && mid < left + width) || active {
-                                CLR_ACCENT_FG
+                                CLR_BG
                             } else {
                                 CLR_MUTED
                             };
@@ -152,11 +149,11 @@ impl SegmentControl {
 
         div()
             .flex_none()
-            .p(u(3.0))
-            .rounded(u(8.0))
-            .bg(crate::rgb(CLR_BG))
+            .p(u(4.5))
+            .rounded_full()
+            .bg(crate::rgb(CLR_SURFACE))
             .border_1()
-            .border_color(crate::rgb(CLR_RULE))
+            .border_color(crate::rgb(CLR_LINE))
             .child(
                 div()
                     .relative()
