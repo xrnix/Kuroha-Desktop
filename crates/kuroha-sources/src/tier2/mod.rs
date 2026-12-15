@@ -150,14 +150,20 @@ pub async fn popular(http: &HttpClient, cfg: &SourceConfig, page: u32) -> Result
             parse_json_manga_list(&json, s, cfg)
         }
         DeclarativeMode::Html => {
+            let mut first_err: Option<SourceError> = None;
             let mut res = match http.get_text(&url, &cfg.headers, Some(&cfg.base_url)).await {
                 Ok(html) => parse_html_manga_list(&html, s, cfg),
-                Err(_) if page == 1 && url != cfg.base_url => Err(SourceError::ParseMismatch("fallback".into())),
+                Err(e) if page == 1 && url != cfg.base_url => {
+                    first_err = Some(e);
+                    Err(SourceError::ParseMismatch("fallback".into()))
+                }
                 Err(e) => return Err(e),
             };
             if res.is_err() && page == 1 && url.trim_end_matches('/') != cfg.base_url.trim_end_matches('/') {
-                if let Ok(home_html) = http.get_text(&cfg.base_url, &cfg.headers, Some(&cfg.base_url)).await {
-                    res = parse_html_manga_list(&home_html, s, cfg);
+                match http.get_text(&cfg.base_url, &cfg.headers, Some(&cfg.base_url)).await {
+                    Ok(home_html) => res = parse_html_manga_list(&home_html, s, cfg),
+                    Err(e) if first_err.is_none() => first_err = Some(e),
+                    Err(_) => {}
                 }
             }
             if res.as_ref().map(|v| v.is_empty()).unwrap_or(true) && page == 1 {
@@ -177,6 +183,11 @@ pub async fn popular(http: &HttpClient, cfg: &SourceConfig, page: u32) -> Result
                 let sm = sitemap_mangas(http, cfg).await;
                 if !sm.is_empty() {
                     res = Ok(sm);
+                }
+            }
+            if res.is_err() {
+                if let Some(e) = first_err {
+                    return Err(e);
                 }
             }
             if let Ok(ref mut list) = res {

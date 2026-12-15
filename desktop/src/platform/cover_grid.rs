@@ -9,6 +9,7 @@ use gpui::{
 use serde_json::json;
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
@@ -20,6 +21,7 @@ const COVER_DIMS: (u32, u32) = ((TILE_W * 1.5) as u32, (CARD_COVER_H * 1.5) as u
 const ICON_DIMS: (u32, u32) = (88, 88);
 
 static DISK_CACHE_ROOT: OnceLock<PathBuf> = OnceLock::new();
+static COVER_FETCH_GATE: async_lock::Semaphore = async_lock::Semaphore::new(2);
 
 pub fn grid(width: f32, pad: f32, gap: f32, min: f32) -> (usize, f32) {
     let usable = (width / crate::ui_scale() - 2.0 * pad).max(min);
@@ -57,10 +59,11 @@ async fn decode_from_disk(
     (w, h): (u32, u32),
     cx: &mut AsyncApp,
 ) -> Result<TiledPicture, String> {
+    let bg = cx.background_executor().clone();
     cx.background_executor()
         .spawn(async move {
             let raw = std::fs::read(&path).map_err(|e| e.to_string())?;
-            images::decode_img_bytes(raw, images::fill(w, h)).await
+            images::decode_cover_fit_bytes(raw, w, h, &bg).await
         })
         .await
 }
@@ -70,6 +73,19 @@ pub async fn enqueue_cover(
     cx: &mut AsyncApp,
     url: &str,
 ) -> Result<TiledPicture, String> {
+    enqueue_cover_checked(source, cx, url, None).await
+}
+
+async fn enqueue_cover_checked(
+    source: &SourceHandle,
+    cx: &mut AsyncApp,
+    url: &str,
+    cancel: Option<(&Arc<AtomicU64>, u64)>,
+) -> Result<TiledPicture, String> {
+    let is_cancelled = || cancel.is_some_and(|(cell, ep)| cell.load(Ordering::Relaxed) != ep);
+    if is_cancelled() {
+        return Err("cancelled".into());
+    }
     let disk_path = cache_entry_path(url);
     if let Some(path) = disk_path.as_ref().filter(|p| is_valid_cached(p))
         && let Ok(pic) = decode_from_disk(path.clone(), COVER_DIMS, cx).await
@@ -77,18 +93,27 @@ pub async fn enqueue_cover(
         return Ok(pic);
     }
 
-    let dl_result = source
-        .call(cx, "download", json!({ "url": url }))
-        .await
-        .and_then(|v| {
-            v.as_str()
-                .map(PathBuf::from)
-                .ok_or_else(|| "no file from host".to_string())
-        });
+    let dl_result = {
+        let _fetch_guard = COVER_FETCH_GATE.acquire().await;
+        if is_cancelled() {
+            return Err("cancelled".into());
+        }
+        source
+            .call(cx, "download", json!({ "url": url }))
+            .await
+            .and_then(|v| {
+                v.as_str()
+                    .map(PathBuf::from)
+                    .ok_or_else(|| "no file from host".to_string())
+            })
+    };
 
     let temp_file = match (dl_result, &disk_path) {
         (Ok(p), _) => p,
         (Err(err), Some(stale)) if stale.exists() => {
+            if is_cancelled() {
+                return Err("cancelled".into());
+            }
             return decode_from_disk(stale.clone(), COVER_DIMS, cx)
                 .await
                 .map_err(|_| err);
@@ -96,47 +121,26 @@ pub async fn enqueue_cover(
         (Err(err), _) => return Err(err),
     };
 
-    let Some(dest) = disk_path else {
-        return cx
-            .background_executor()
-            .spawn(async move {
-                let res = images::decode_img_file(
-                    temp_file.clone(),
-                    images::fill(COVER_DIMS.0, COVER_DIMS.1),
-                )
-                .await;
-                let _ = std::fs::remove_file(&temp_file);
-                res
-            })
-            .await;
-    };
-
+    let cancel_owned = cancel.map(|(cell, ep)| (cell.clone(), ep));
+    let bg = cx.background_executor().clone();
     cx.background_executor()
         .spawn(async move {
-            let moved = dest
-                .parent()
-                .map(std::fs::create_dir_all)
-                .transpose()
-                .and_then(|_| {
-                    std::fs::rename(&temp_file, &dest)
-                        .or_else(|_| std::fs::copy(&temp_file, &dest).map(|_| ()))
-                });
-            if moved.is_err() {
-                let res = images::decode_img_file(
-                    temp_file.clone(),
-                    images::fill(COVER_DIMS.0, COVER_DIMS.1),
-                )
-                .await;
-                let _ = std::fs::remove_file(&temp_file);
-                return res;
-            }
+            let raw = std::fs::read(&temp_file).map_err(|e| e.to_string());
             let _ = std::fs::remove_file(&temp_file);
-            let raw = std::fs::read(&dest).map_err(|e| e.to_string())?;
-            let decoded = images::decode_img_bytes(raw, images::fill(COVER_DIMS.0, COVER_DIMS.1)).await;
-            if decoded.is_err() {
-                let _ = std::fs::remove_file(&dest);
+            let raw = raw?;
+            if let Some(dest) = disk_path {
+                if let Some(dir) = dest.parent() {
+                    let _ = std::fs::create_dir_all(dir);
+                }
+                let _ = std::fs::write(&dest, &raw);
             }
-            decoded
+            if cancel_owned
+                .as_ref()
+                .is_some_and(|(cell, ep)| cell.load(Ordering::Relaxed) != *ep)
+            {
+                return Err("cancelled".into());
+            }
+            images::decode_cover_fit_bytes(raw, COVER_DIMS.0, COVER_DIMS.1, &bg).await
         })
         .await
 }
@@ -147,9 +151,18 @@ pub enum CoverSource {
     Icon,
 }
 
-async fn load_asset(kind: CoverSource, cx: &mut AsyncApp, url: &str) -> Result<TiledPicture, String> {
+async fn load_asset(
+    kind: CoverSource,
+    cx: &mut AsyncApp,
+    url: &str,
+    cancel: Option<(&Arc<AtomicU64>, u64)>,
+) -> Result<TiledPicture, String> {
+    let is_cancelled = || cancel.is_some_and(|(cell, ep)| cell.load(Ordering::Relaxed) != ep);
+    if is_cancelled() {
+        return Err("cancelled".into());
+    }
     match kind {
-        CoverSource::Cover(src) => enqueue_cover(&src, cx, url).await,
+        CoverSource::Cover(src) => enqueue_cover_checked(&src, cx, url, cancel).await,
         CoverSource::RemoteCover | CoverSource::Icon => {
             let dims = match kind {
                 CoverSource::RemoteCover => COVER_DIMS,
@@ -163,14 +176,19 @@ async fn load_asset(kind: CoverSource, cx: &mut AsyncApp, url: &str) -> Result<T
             }
 
             let target = url.to_string();
-            let (tx, rx) = futures::channel::oneshot::channel();
-            std::thread::spawn(move || {
-                let _ = tx.send(crate::extensions::download_ext_icon(&target));
-            });
+            let dl_res = {
+                let _fetch_guard = COVER_FETCH_GATE.acquire().await;
+                if is_cancelled() {
+                    return Err("cancelled".into());
+                }
+                cx.background_executor()
+                    .spawn(async move { crate::extensions::download_ext_icon(&target) })
+                    .await
+            };
 
-            let bytes = match rx.await {
-                Ok(Ok(data)) => data,
-                Ok(Err(err)) => {
+            let bytes = match dl_res {
+                Ok(data) => data,
+                Err(err) => {
                     if let Some(stale) = disk_path.filter(|p| p.exists()) {
                         return decode_from_disk(stale, dims, cx)
                             .await
@@ -178,39 +196,58 @@ async fn load_asset(kind: CoverSource, cx: &mut AsyncApp, url: &str) -> Result<T
                     }
                     return Err(err);
                 }
-                Err(_) => return Err("remote image fetch cancelled".into()),
             };
 
-            if let Some(dest) = disk_path {
-                let copy = bytes.clone();
-                let _ = cx
-                    .background_executor()
-                    .spawn(async move {
+            let cancel_owned = cancel.map(|(cell, ep)| (cell.clone(), ep));
+            let bg = cx.background_executor().clone();
+            cx.background_executor()
+                .spawn(async move {
+                    if let Some(dest) = disk_path {
                         if let Some(dir) = dest.parent() {
                             let _ = std::fs::create_dir_all(dir);
                         }
-                        let _ = std::fs::write(&dest, copy);
-                    })
-                    .await;
-            }
-
-            cx.background_executor()
-                .spawn(async move {
-                    images::decode_img_bytes(bytes, images::fill(dims.0, dims.1)).await
+                        let _ = std::fs::write(&dest, &bytes);
+                    }
+                    if cancel_owned
+                        .as_ref()
+                        .is_some_and(|(cell, ep)| cell.load(Ordering::Relaxed) != *ep)
+                    {
+                        return Err("cancelled".into());
+                    }
+                    images::decode_cover_fit_bytes(bytes, dims.0, dims.1, &bg).await
                 })
                 .await
         }
     }
 }
 
-#[derive(Default)]
 pub struct CoverStore {
     pending: HashSet<String>,
     errored: HashSet<String>,
     offline_misses: HashSet<String>,
+    notify_scheduled: bool,
+    epoch: Arc<AtomicU64>,
+}
+
+impl Default for CoverStore {
+    fn default() -> Self {
+        Self {
+            pending: HashSet::new(),
+            errored: HashSet::new(),
+            offline_misses: HashSet::new(),
+            notify_scheduled: false,
+            epoch: Arc::new(AtomicU64::new(0)),
+        }
+    }
 }
 
 impl CoverStore {
+    pub fn reset(&mut self) {
+        self.epoch.fetch_add(1, Ordering::Relaxed);
+        self.pending.clear();
+        self.errored.clear();
+    }
+
     pub fn get<V: 'static>(
         &mut self,
         cache: &Entity<TextureCache>,
@@ -233,35 +270,65 @@ impl CoverStore {
 
         let key = url.to_string();
         let cache = cache.clone();
+        let epoch_cell = self.epoch.clone();
+        let expected_epoch = epoch_cell.load(Ordering::Relaxed);
         cx.spawn(async move |this, cx| {
             let outcome = match kind {
-                Some(k) => load_asset(k, cx, &key).await,
+                Some(k) => load_asset(k, cx, &key, Some((&epoch_cell, expected_epoch))).await,
                 None => match cache_entry_path(&key) {
                     Some(p) => decode_from_disk(p, COVER_DIMS, cx).await,
                     None => Err("no cached cover".into()),
                 },
             };
 
-            let _ = this.update(cx, |view, cx| {
-                let state = field(view);
-                state.pending.remove(&key);
-                match outcome {
-                    Ok(pic) => {
-                        cache.update(cx, |c, _| {
-                            let drops = c.insert(key, pic);
-                            c.queue_drops(drops);
-                        });
-                        cx.notify();
+            if epoch_cell.load(Ordering::Relaxed) != expected_epoch {
+                return;
+            }
+
+            let schedule_batch = this
+                .update(cx, |view, cx| {
+                    let state = field(view);
+                    if state.epoch.load(Ordering::Relaxed) != expected_epoch {
+                        return false;
                     }
-                    Err(_) if offline => {
-                        state.offline_misses.insert(key);
+                    state.pending.remove(&key);
+                    match outcome {
+                        Ok(pic) => {
+                            cache.update(cx, |c, _| {
+                                let drops = c.insert(key, pic);
+                                c.queue_drops(drops);
+                            });
+                            if !state.notify_scheduled {
+                                state.notify_scheduled = true;
+                                true
+                            } else {
+                                false
+                            }
+                        }
+                        Err(_) if offline => {
+                            state.offline_misses.insert(key);
+                            false
+                        }
+                        Err(err) => {
+                            if err != "cancelled" {
+                                eprintln!("cover: {err}");
+                                state.errored.insert(key);
+                            }
+                            false
+                        }
                     }
-                    Err(err) => {
-                        eprintln!("cover: {err}");
-                        state.errored.insert(key);
-                    }
-                }
-            });
+                })
+                .unwrap_or(false);
+
+            if schedule_batch {
+                cx.background_executor()
+                    .timer(Duration::from_millis(80))
+                    .await;
+                let _ = this.update(cx, |view, cx| {
+                    field(view).notify_scheduled = false;
+                    cx.notify();
+                });
+            }
         })
         .detach();
         None

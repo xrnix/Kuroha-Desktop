@@ -233,7 +233,39 @@ impl ExtensionRegistry {
         cx.notify();
     }
 
-    fn sync_enabled_rust_sources(&mut self, cx: &mut Context<Self>) {
+    fn catalog_entries(&self) -> Vec<crate::data::gdrive_sync::SourceCatalogEntry> {
+        let mut out = Vec::with_capacity(self.rust_brands.len() + self.sources.len());
+        for brand in &self.rust_brands {
+            let pkg = rust_pkg_id(&brand.brand_id);
+            let base_url = brand.domains.first().cloned().unwrap_or_default();
+            for lang in &brand.langs {
+                out.push(crate::data::gdrive_sync::SourceCatalogEntry {
+                    id: rust_source_id(&brand.brand_id, lang),
+                    name: brand.name.clone(),
+                    lang: lang.clone(),
+                    pkg: pkg.clone(),
+                    base_url: base_url.clone(),
+                });
+            }
+        }
+        for s in &self.sources {
+            if !is_rust_pkg(&s.pkg) {
+                out.push(crate::data::gdrive_sync::SourceCatalogEntry {
+                    id: s.id.clone(),
+                    name: s.name.clone(),
+                    lang: s.lang.clone(),
+                    pkg: s.pkg.clone(),
+                    base_url: s.base_url.clone(),
+                });
+            }
+        }
+        out
+    }
+
+    pub fn refresh_enabled_rust_sources_if_changed(&mut self, cx: &mut Context<Self>) {
+        if self.rust_brands.is_empty() {
+            return;
+        }
         let enabled: HashSet<String> = self
             .store
             .read(cx)
@@ -242,7 +274,19 @@ impl ExtensionRegistry {
             .iter()
             .cloned()
             .collect();
+        let needs_update = self.rust_brands.iter().any(|brand| {
+            let is_enabled = enabled.contains(&brand.brand_id)
+                || brand.variants.iter().any(|v| enabled.contains(&v.id));
+            let pkg = rust_pkg_id(&brand.brand_id);
+            is_enabled != self.installed.contains(&pkg)
+        });
+        if needs_update {
+            self.rebuild_enabled_rust_sources(&enabled);
+            cx.notify();
+        }
+    }
 
+    fn rebuild_enabled_rust_sources(&mut self, enabled: &HashSet<String>) {
         self.sources.retain(|s| !is_rust_pkg(&s.pkg));
         self.installed.retain(|p| !is_rust_pkg(p));
         self.versions.retain(|p, _| !is_rust_pkg(p));
@@ -268,6 +312,24 @@ impl ExtensionRegistry {
             }
         }
         sort_catalog(&mut self.sources);
+    }
+
+    fn sync_enabled_rust_sources(&mut self, cx: &mut Context<Self>) {
+        let entries = self.catalog_entries();
+        if !entries.is_empty() {
+            let _ = self
+                .store
+                .update(cx, |s, cx| s.update_source_catalog(entries, cx));
+        }
+        let enabled: HashSet<String> = self
+            .store
+            .read(cx)
+            .prefs()
+            .enabled_rust_sources
+            .iter()
+            .cloned()
+            .collect();
+        self.rebuild_enabled_rust_sources(&enabled);
     }
 
     fn rebuild_combined_index(&mut self, mode: SourceEngineMode) {

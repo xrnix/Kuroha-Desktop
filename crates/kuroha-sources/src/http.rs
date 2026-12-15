@@ -225,7 +225,7 @@ impl HttpClient {
         {
             if let Ok(guard) = self.clearance.read() {
                 if let Some((_cookie, ua)) = Self::lookup_clearance(&guard, &host) {
-                    if ua.contains("iPhone") || ua.contains("iPad") {
+                    if !ua.is_empty() && !ua.contains("Chrome/") {
                         return self.fallback_client();
                     }
                     return &self.client;

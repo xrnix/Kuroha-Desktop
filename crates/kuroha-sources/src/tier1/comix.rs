@@ -381,9 +381,20 @@ async fn api_get(
         hdrs.insert("X-Requested-With".into(), "XMLHttpRequest".into());
         hdrs.insert("X-Rt".into(), "0".into());
 
-        let (bytes, x_enc) = http
+        let (bytes, x_enc) = match http
             .get_bytes_and_header(&signed_url, &hdrs, Some(referer), "x-enc")
-            .await?;
+            .await
+        {
+            Ok(v) => v,
+            Err(SourceError::HttpStatus { status: 403 | 503, .. }) => {
+                return Err(SourceError::HttpStatus {
+                    status: 403,
+                    url: format!("{b}/@waf/challenge"),
+                    cloudflare: true,
+                });
+            }
+            Err(e) => return Err(e),
+        };
         let text = if x_enc.as_deref() == Some("3") {
             key.decrypt(&bytes)?
         } else {
@@ -568,11 +579,26 @@ pub async fn chapters(http: &HttpClient, cfg: &SourceConfig, url: &str) -> Resul
     let id = extract_manga_id(url);
     let referer = abs_url(b, url);
     let mut out = Vec::new();
+    let mut seen_cids = std::collections::HashSet::new();
     let mut page = 1u32;
 
     loop {
+        if page > 1 {
+            tokio::time::sleep(Duration::from_millis(350)).await;
+        }
         let path = format!("/api/v1/manga/{id}/chapters?page={page}&limit=100&order[number]=desc&v=0&w=0");
-        let json = api_get(http, cfg, &path, &referer).await?;
+        let json = match api_get(http, cfg, &path, &referer).await {
+            Ok(j) => j,
+            Err(_) if page > 1 => {
+                tokio::time::sleep(Duration::from_millis(1500)).await;
+                match api_get(http, cfg, &path, &referer).await {
+                    Ok(j) => j,
+                    Err(_) if !out.is_empty() => break,
+                    Err(e) => return Err(e),
+                }
+            }
+            Err(e) => return Err(e),
+        };
         let res = json
             .get("result")
             .ok_or_else(|| SourceError::ParseMismatch("Comix chapters missing result".into()))?;
@@ -583,12 +609,13 @@ pub async fn chapters(http: &HttpClient, cfg: &SourceConfig, url: &str) -> Resul
         if items.is_empty() {
             break;
         }
+        let prev_len = out.len();
         for c in items {
             let cid = c
                 .get("id")
                 .and_then(|v| v.as_i64().map(|n| n.to_string()).or_else(|| v.as_str().map(|s| s.to_string())))
                 .unwrap_or_default();
-            if cid.is_empty() {
+            if cid.is_empty() || !seen_cids.insert(cid.clone()) {
                 continue;
             }
             let num = c.get("number").and_then(|v| v.as_f64()).map(|n| n as f32);
@@ -633,8 +660,12 @@ pub async fn chapters(http: &HttpClient, cfg: &SourceConfig, url: &str) -> Resul
             .get("pagination")
             .and_then(|p| p.get("last_page"))
             .and_then(|v| v.as_u64())
-            .unwrap_or(page as u64) as u32;
-        if page >= last_page || page >= 20 {
+            .map(|lp| lp as u32);
+        let done = match last_page {
+            Some(lp) => page >= lp,
+            None => items.len() < 100 || out.len() == prev_len,
+        };
+        if done || page >= 50 {
             break;
         }
         page += 1;

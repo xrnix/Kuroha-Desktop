@@ -3,7 +3,7 @@ use crate::html::{
     collect_chapter_links, collect_manga_cards, collect_page_images, doc_first_text,
     extract_chapter_number, extract_image_attr, first_attr, first_text, is_junk_cover_image,
     looks_like_chapter_url, meta_description, meta_image, meta_title, parse_html, resolve_url,
-    select, select_in,
+    select, select_in, unpack_packer_scripts,
 };
 use crate::http::HttpClient;
 use crate::model::{Chapter, Manga, Page, SearchFilters, SourceConfig};
@@ -280,28 +280,110 @@ pub async fn chapters(http: &HttpClient, cfg: &SourceConfig, url: &str) -> Resul
 pub async fn pages(http: &HttpClient, cfg: &SourceConfig, url: &str) -> Result<Vec<Page>> {
     let html = http.get_text(url, &cfg.headers, Some(&cfg.base_url)).await?;
 
-    // Primary: ts_reader.run({...}) embedded JSON (multiline-safe)
+    // Primary: ts_reader.run({...}) embedded JSON (raw HTML or Dean Edwards packed script)
+    let unpacked;
+    let search_bufs: [&str; 2] = if html.contains("ts_reader.run") {
+        [&html, ""]
+    } else {
+        unpacked = unpack_packer_scripts(&html);
+        [&html, &unpacked]
+    };
     if let Ok(re) = Regex::new(r"(?s)ts_reader\.run\(\s*(\{.*?\})\s*\);?") {
-        if let Some(cap) = re.captures(&html) {
-            if let Ok(json) = serde_json::from_str::<serde_json::Value>(&cap[1]) {
-                if let Some(sources) = json.get("sources").and_then(|s| s.as_array()) {
-                    for src in sources {
-                        if let Some(imgs) = src.get("images").and_then(|i| i.as_array()) {
-                            let mut pages = Vec::new();
-                            for (idx, val) in imgs.iter().enumerate() {
-                                if let Some(s) = val.as_str() {
-                                    if let Some(resolved) = resolve_url(&cfg.base_url, s) {
-                                        pages.push(Page {
-                                            index: idx,
-                                            image_url: resolved,
-                                            referer: Some(url.to_string()),
-                                            headers: Default::default(),
-                                        });
+        for buf in search_bufs {
+            if buf.is_empty() {
+                continue;
+            }
+            if let Some(cap) = re.captures(buf) {
+                if let Ok(json) = serde_json::from_str::<serde_json::Value>(&cap[1]) {
+                    if let Some(sources) = json.get("sources").and_then(|s| s.as_array()) {
+                        for src in sources {
+                            if let Some(imgs) = src.get("images").and_then(|i| i.as_array()) {
+                                let mut pages = Vec::new();
+                                for val in imgs.iter() {
+                                    if let Some(s) = val.as_str() {
+                                        if let Some(resolved) = resolve_url(&cfg.base_url, s) {
+                                            let low = resolved.to_ascii_lowercase();
+                                            if low.ends_with(".svg") || low.contains("readerarea.svg") || is_junk_cover_image(&resolved) {
+                                                continue;
+                                            }
+                                            pages.push(Page {
+                                                index: pages.len(),
+                                                image_url: resolved,
+                                                referer: Some(url.to_string()),
+                                                headers: Default::default(),
+                                            });
+                                        }
                                     }
                                 }
+                                if !pages.is_empty() {
+                                    return Ok(pages);
+                                }
                             }
-                            if !pages.is_empty() {
-                                return Ok(pages);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // ReaderBlob.start({"k":"...","iv":"...","c":"..."}) AES-GCM encrypted pages (LectorHentai, MangaTV, etc.)
+    if let Ok(re) = regex::Regex::new(r"(?s)ReaderBlob\.start\(\s*(\{.*?\})\s*\)") {
+        for buf in search_bufs {
+            if buf.is_empty() {
+                continue;
+            }
+            if let Some(cap) = re.captures(buf) {
+                if let Ok(blob) = serde_json::from_str::<serde_json::Value>(&cap[1]) {
+                    if let (Some(k_b64), Some(iv_b64), Some(c_b64)) = (
+                        blob.get("k").and_then(|v| v.as_str()),
+                        blob.get("iv").and_then(|v| v.as_str()),
+                        blob.get("c").and_then(|v| v.as_str()),
+                    ) {
+                        use aes_gcm::{aead::Aead, Aes128Gcm, Aes256Gcm, KeyInit, Nonce};
+                        use base64::{engine::general_purpose::STANDARD, Engine as _};
+                        if let (Ok(k), Ok(iv), Ok(c)) = (
+                            STANDARD.decode(k_b64.trim()),
+                            STANDARD.decode(iv_b64.trim()),
+                            STANDARD.decode(c_b64.trim()),
+                        ) {
+                            let plain = if k.len() == 32 && iv.len() == 12 {
+                                Aes256Gcm::new_from_slice(&k)
+                                    .ok()
+                                    .and_then(|cipher| cipher.decrypt(Nonce::from_slice(&iv), c.as_ref()).ok())
+                            } else if k.len() == 16 && iv.len() == 12 {
+                                Aes128Gcm::new_from_slice(&k)
+                                    .ok()
+                                    .and_then(|cipher| cipher.decrypt(Nonce::from_slice(&iv), c.as_ref()).ok())
+                            } else {
+                                None
+                            };
+                            if let Some(bytes) = plain {
+                                if let Ok(v) = serde_json::from_slice::<serde_json::Value>(&bytes) {
+                                    let arr = v.get("p").or_else(|| v.get("images")).and_then(|a| a.as_array());
+                                    if let Some(imgs) = arr {
+                                        let pages: Vec<Page> = imgs
+                                            .iter()
+                                            .filter_map(|x| x.as_str())
+                                            .filter_map(|s| resolve_url(&cfg.base_url, s))
+                                            .filter(|u| {
+                                                let low = u.to_ascii_lowercase();
+                                                !low.ends_with(".svg")
+                                                    && !low.contains("readerarea.svg")
+                                                    && !is_junk_cover_image(u)
+                                            })
+                                            .enumerate()
+                                            .map(|(idx, image_url)| Page {
+                                                index: idx,
+                                                image_url,
+                                                referer: Some(url.to_string()),
+                                                headers: Default::default(),
+                                            })
+                                            .collect();
+                                        if !pages.is_empty() {
+                                            return Ok(pages);
+                                        }
+                                    }
+                                }
                             }
                         }
                     }
@@ -320,6 +402,10 @@ pub async fn pages(http: &HttpClient, cfg: &SourceConfig, url: &str) -> Result<V
     let mut pages: Vec<Page> = select(&doc, img_sel)
         .into_iter()
         .filter_map(|img| extract_image_attr(img, &cfg.image_attrs, &cfg.base_url))
+        .filter(|u| {
+            let low = u.to_ascii_lowercase();
+            !low.ends_with(".svg") && !low.contains("readerarea.svg") && !is_junk_cover_image(u)
+        })
         .enumerate()
         .map(|(idx, image_url)| Page {
             index: idx,

@@ -198,7 +198,79 @@ fn parse_list(cfg: &SourceConfig, html: &str) -> Vec<Manga> {
     out
 }
 
+fn is_nhentai_net(cfg: &SourceConfig) -> bool {
+    url::Url::parse(&cfg.base_url)
+        .ok()
+        .and_then(|u| u.host_str().map(|s| s.trim_start_matches("www.").eq_ignore_ascii_case("nhentai.net")))
+        .unwrap_or(false)
+}
+
+fn nh_extract_gid(url: &str) -> String {
+    let trimmed = url.trim_end_matches('/');
+    if let Some(pos) = trimmed.rfind("/g/") {
+        trimmed[pos + 3..].split('/').next().unwrap_or("").to_string()
+    } else {
+        trimmed.rsplit('/').next().unwrap_or(trimmed).to_string()
+    }
+}
+
+async fn nh_search_api(http: &HttpClient, cfg: &SourceConfig, query: &str, sort: &str, page: u32) -> Result<Vec<Manga>> {
+    let q_enc: String = url::form_urlencoded::byte_serialize(query.as_bytes()).collect();
+    let url = format!(
+        "{}/api/v2/search?query={}&sort={}&page={}",
+        base(cfg),
+        q_enc,
+        sort,
+        page.max(1)
+    );
+    let text = http.get_text(&url, &cfg.headers, Some(&cfg.base_url)).await?;
+    let json: Value = serde_json::from_str(&text)
+        .map_err(|e| SourceError::ParseMismatch(format!("nhentai v2 JSON error: {e}")))?;
+    let items = json
+        .get("result")
+        .and_then(|v| v.as_array())
+        .ok_or_else(|| SourceError::ParseMismatch("nhentai v2 missing result array".into()))?;
+    let mut out = Vec::with_capacity(items.len());
+    for item in items {
+        let Some(id) = item.get("id").and_then(|v| v.as_u64()) else {
+            continue;
+        };
+        let title = item
+            .get("english_title")
+            .or_else(|| item.get("japanese_title"))
+            .and_then(|v| v.as_str())
+            .map(clean_text)
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| format!("Gallery {id}"));
+        let cover_url = item
+            .get("thumbnail")
+            .and_then(|v| v.as_str())
+            .map(|p| format!("https://t3.nhentai.net/{}", p.trim_start_matches('/')));
+        let g_url = format!("{}/g/{id}/", base(cfg));
+        out.push(Manga {
+            id: id.to_string(),
+            title,
+            url: g_url,
+            cover_url,
+            author: None,
+            description: None,
+            genres: vec![],
+            status: Some("completed".into()),
+        });
+    }
+    Ok(out)
+}
+
 pub async fn popular(http: &HttpClient, cfg: &SourceConfig, page: u32) -> Result<Vec<Manga>> {
+    if is_nhentai_net(cfg) {
+        let lang = mangaLang(&cfg.lang);
+        let q = if lang.is_empty() {
+            "pages:>0".to_string()
+        } else {
+            format!("language:{lang}")
+        };
+        return nh_search_api(http, cfg, &q, "popular", page).await;
+    }
     let host = url::Url::parse(&cfg.base_url)
         .ok()
         .and_then(|u| u.host_str().map(|s| s.trim_start_matches("www.").to_string()))
@@ -247,6 +319,16 @@ pub async fn search(
     query: &str,
     page: u32,
 ) -> Result<Vec<Manga>> {
+    if is_nhentai_net(cfg) {
+        let lang = mangaLang(&cfg.lang);
+        let q = match (query.trim().is_empty(), lang.is_empty()) {
+            (true, true) => "pages:>0".to_string(),
+            (true, false) => format!("language:{lang}"),
+            (false, true) => query.trim().to_string(),
+            (false, false) => format!("{} language:{lang}", query.trim()),
+        };
+        return nh_search_api(http, cfg, &q, "popular", page).await;
+    }
     let lang = mangaLang(&cfg.lang);
     let encoded: String = url::form_urlencoded::byte_serialize(query.as_bytes()).collect();
     let candidates = if lang.is_empty() {
@@ -272,6 +354,44 @@ pub async fn search(
 }
 
 pub async fn details(http: &HttpClient, cfg: &SourceConfig, url: &str) -> Result<Manga> {
+    if is_nhentai_net(cfg) {
+        let gid = nh_extract_gid(url);
+        let api_url = format!("{}/api/v2/galleries/{gid}", base(cfg));
+        let text = http.get_text(&api_url, &cfg.headers, Some(&cfg.base_url)).await?;
+        let json: Value = serde_json::from_str(&text)
+            .map_err(|e| SourceError::ParseMismatch(format!("nhentai v2 details JSON error: {e}")))?;
+        let title = json
+            .get("title")
+            .and_then(|t| t.get("english").or_else(|| t.get("pretty")).or_else(|| t.get("japanese")))
+            .and_then(|v| v.as_str())
+            .map(clean_text)
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| format!("Gallery {gid}"));
+        let cover_url = json
+            .get("cover")
+            .and_then(|c| c.get("path"))
+            .and_then(|v| v.as_str())
+            .map(|p| format!("https://t3.nhentai.net/{}", p.trim_start_matches('/')));
+        let genres = json
+            .get("tags")
+            .and_then(|v| v.as_array())
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(|t| t.get("name").and_then(|n| n.as_str()).map(|s| s.to_string()))
+                    .collect()
+            })
+            .unwrap_or_default();
+        return Ok(Manga {
+            id: gid.clone(),
+            title,
+            url: url.to_string(),
+            cover_url,
+            author: None,
+            description: None,
+            genres,
+            status: Some("completed".into()),
+        });
+    }
     let html = http
         .get_text(url, &cfg.headers, Some(&cfg.base_url))
         .await?;
@@ -322,6 +442,15 @@ pub async fn details(http: &HttpClient, cfg: &SourceConfig, url: &str) -> Result
 }
 
 pub async fn chapters(http: &HttpClient, cfg: &SourceConfig, url: &str) -> Result<Vec<Chapter>> {
+    if is_nhentai_net(cfg) {
+        return Ok(vec![Chapter {
+            id: url.to_string(),
+            name: "Chapter".into(),
+            url: url.to_string(),
+            number: Some(1.0),
+            date_upload: None,
+        }]);
+    }
     // Gallery sites have a single synthetic chapter pointing at the gallery page.
     let html = http
         .get_text(url, &cfg.headers, Some(&cfg.base_url))
@@ -362,6 +491,34 @@ fn parse_json_map(html: &str) -> Option<Value> {
 }
 
 pub async fn pages(http: &HttpClient, cfg: &SourceConfig, url: &str) -> Result<Vec<Page>> {
+    if is_nhentai_net(cfg) {
+        let gid = nh_extract_gid(url);
+        let api_url = format!("{}/api/v2/galleries/{gid}", base(cfg));
+        let text = http.get_text(&api_url, &cfg.headers, Some(&cfg.base_url)).await?;
+        let json: Value = serde_json::from_str(&text)
+            .map_err(|e| SourceError::ParseMismatch(format!("nhentai v2 pages JSON error: {e}")))?;
+        let arr = json
+            .get("pages")
+            .and_then(|v| v.as_array())
+            .ok_or_else(|| SourceError::ParseMismatch("nhentai v2 missing pages array".into()))?;
+        let out: Vec<Page> = arr
+            .iter()
+            .enumerate()
+            .filter_map(|(i, p)| {
+                let path = p.get("path").and_then(|v| v.as_str())?;
+                Some(Page {
+                    index: i,
+                    image_url: format!("https://i3.nhentai.net/{}", path.trim_start_matches('/')),
+                    referer: Some(url.to_string()),
+                    headers: HashMap::new(),
+                })
+            })
+            .collect();
+        if out.is_empty() {
+            return Err(SourceError::ParseMismatch("nhentai v2 returned 0 pages".into()));
+        }
+        return Ok(out);
+    }
     let html = http
         .get_text(url, &cfg.headers, Some(&cfg.base_url))
         .await?;

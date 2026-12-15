@@ -250,9 +250,29 @@ pub async fn popular(
         format!("{base}{}", p.popular_path.replace("{page}", &page.to_string()))
     };
     let mut first_err = None;
+    let mut fetched_ok = false;
     let mut items = Vec::new();
     match http.get_text(&url, &cfg.headers, Some(&cfg.base_url)).await {
-        Ok(html) => items = parse_listing(&html, cfg, &p),
+        Ok(html) => {
+            fetched_ok = true;
+            items = parse_listing(&html, cfg, &p);
+            if items.is_empty() {
+                let doc = parse_html(&html);
+                items = collect_manga_cards(&doc, &cfg.base_url, &url, &cfg.image_attrs)
+                    .into_iter()
+                    .map(|(u, title, cover_url)| Manga {
+                        id: u.clone(),
+                        title,
+                        url: u,
+                        cover_url,
+                        author: None,
+                        description: None,
+                        genres: vec![],
+                        status: None,
+                    })
+                    .collect();
+            }
+        }
         Err(e) => first_err = Some(e),
     }
     if items.is_empty() && page == 1 && cfg.selectors.popular_url.is_none() && p.popular_path != "/" {
@@ -280,6 +300,9 @@ pub async fn popular(
         }
     }
     if items.is_empty() {
+        if page > 1 && fetched_ok {
+            return Ok(Vec::new());
+        }
         if let Some(e) = first_err {
             return Err(e);
         }
@@ -313,7 +336,19 @@ pub async fn search(
     }
     let p = profile(engine);
     let base = cfg.base_url.trim_end_matches('/');
-    let encoded: String = url::form_urlencoded::byte_serialize(query.as_bytes()).collect();
+    let encoded: String = if matches!(engine, CmsEngine::MangaBox) && cfg.selectors.search_url.is_none() {
+        query
+            .trim()
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join("_")
+            .chars()
+            .filter(|c| c.is_ascii_alphanumeric() || *c == '_')
+            .collect()
+    } else {
+        url::form_urlencoded::byte_serialize(query.as_bytes()).collect()
+    };
+    let encoded_q: String = url::form_urlencoded::byte_serialize(query.as_bytes()).collect();
     let url = if let Some(tmpl) = &cfg.selectors.search_url {
         tmpl.replace("{base_url}", base)
             .replace("{query}", &encoded)
@@ -326,9 +361,62 @@ pub async fn search(
                 .replace("{page}", &page.to_string())
         )
     };
-    let html = match http.get_text(&url, &cfg.headers, Some(&cfg.base_url)).await {
-        Ok(h) => h,
-        Err(SourceError::HttpStatus { status: 404, .. }) => {
+    let parse_search_html = |html: &str, page_url: &str| -> Vec<Manga> {
+        let mut items = parse_listing(html, cfg, &p);
+        if items.is_empty() {
+            let doc = parse_html(html);
+            items = collect_manga_cards(&doc, &cfg.base_url, page_url, &cfg.image_attrs)
+                .into_iter()
+                .map(|(u, title, cover_url)| Manga {
+                    id: u.clone(),
+                    title,
+                    url: u,
+                    cover_url,
+                    author: None,
+                    description: None,
+                    genres: vec![],
+                    status: None,
+                })
+                .collect();
+        }
+        items
+    };
+    match http.get_text(&url, &cfg.headers, Some(&cfg.base_url)).await {
+        Ok(h) => {
+            let items = parse_listing(&h, cfg, &p);
+            if !items.is_empty() {
+                return Ok(items);
+            }
+            if !query.trim().is_empty() {
+                let q_url = format!("{base}/search?q={encoded_q}&page={page}");
+                if let Ok(q_html) = http.get_text(&q_url, &cfg.headers, Some(&cfg.base_url)).await {
+                    let q_items = parse_search_html(&q_html, &q_url);
+                    if !q_items.is_empty() {
+                        return Ok(q_items);
+                    }
+                }
+            }
+            Ok(parse_search_html(&h, &url))
+        }
+        Err(SourceError::HttpStatus { status: 403 | 404, .. }) => {
+            let q_url = format!("{base}/search?q={encoded_q}&page={page}");
+            if let Ok(q_html) = http.get_text(&q_url, &cfg.headers, Some(&cfg.base_url)).await {
+                let q_items = parse_search_html(&q_html, &q_url);
+                if !q_items.is_empty() || page > 1 {
+                    return Ok(q_items);
+                }
+            }
+            let wp_url = if page > 1 {
+                format!("{base}/?s={encoded_q}&page={page}")
+            } else {
+                format!("{base}/?s={encoded_q}")
+            };
+            if let Ok(wp_html) = http.get_text(&wp_url, &cfg.headers, Some(&cfg.base_url)).await {
+                let wp_items = parse_search_html(&wp_html, &wp_url);
+                if !wp_items.is_empty() || page > 1 {
+                    return Ok(wp_items);
+                }
+            }
             let all = popular(http, cfg, engine, 1).await?;
             let q = query.trim().to_ascii_lowercase();
             let filtered: Vec<Manga> = all
@@ -336,28 +424,10 @@ pub async fn search(
                 .filter(|m| q.is_empty() || m.title.to_ascii_lowercase().contains(&q))
                 .cloned()
                 .collect();
-            return Ok(filtered);
+            Ok(filtered)
         }
-        Err(e) => return Err(e),
-    };
-    let mut items = parse_listing(&html, cfg, &p);
-    if items.is_empty() {
-        let doc = parse_html(&html);
-        items = collect_manga_cards(&doc, &cfg.base_url, &url, &cfg.image_attrs)
-            .into_iter()
-            .map(|(u, title, cover_url)| Manga {
-                id: u.clone(),
-                title,
-                url: u,
-                cover_url,
-                author: None,
-                description: None,
-                genres: vec![],
-                status: None,
-            })
-            .collect();
+        Err(e) => Err(e),
     }
-    Ok(items)
 }
 
 fn parse_listing(html: &str, cfg: &SourceConfig, p: &CmsProfile) -> Vec<Manga> {

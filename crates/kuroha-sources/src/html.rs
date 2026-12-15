@@ -931,3 +931,72 @@ pub fn meta_description(doc: &Html) -> Option<String> {
     }
     None
 }
+
+/// Unpack Dean Edwards `eval(function(p,a,c,k,e,d){...}(...))` scripts embedded in HTML.
+pub fn unpack_packer_scripts(html: &str) -> String {
+    let Ok(re) = regex::Regex::new(
+        r#"(?s)eval\(function\(p,a,c,k,e,[dr]\)\{.*?\}\('((?:[^'\\]|\\.)*)',(\d+),(\d+),'((?:[^'\\]|\\.)*)'\.split\('\|'\)"#,
+    ) else {
+        return String::new();
+    };
+    fn encode_base(mut n: usize, radix: usize) -> String {
+        const DIGITS: &[u8] = b"0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ";
+        if radix <= 1 || radix > DIGITS.len() {
+            return n.to_string();
+        }
+        let mut buf = Vec::new();
+        loop {
+            buf.push(DIGITS[n % radix]);
+            n /= radix;
+            if n == 0 {
+                break;
+            }
+        }
+        buf.reverse();
+        String::from_utf8(buf).unwrap_or_default()
+    }
+    let Ok(word_re) = regex::Regex::new(r"\b[0-9a-zA-Z]+\b") else {
+        return String::new();
+    };
+    let mut out = String::new();
+    for cap in re.captures_iter(html) {
+        let payload = cap[1]
+            .replace("\\'", "'")
+            .replace("\\\"", "\"")
+            .replace("\\\\", "\\");
+        let radix: usize = cap[2].parse().unwrap_or(36);
+        let count: usize = cap[3].parse().unwrap_or(0);
+        let dict: Vec<&str> = cap[4].split('|').collect();
+        let mut map = std::collections::HashMap::with_capacity(count);
+        for i in 0..count {
+            if let Some(&word) = dict.get(i) {
+                if !word.is_empty() {
+                    map.insert(encode_base(i, radix), word);
+                }
+            }
+        }
+        let unpacked = word_re.replace_all(&payload, |m: &regex::Captures| {
+            let tok = &m[0];
+            map.get(tok).copied().unwrap_or(tok).to_string()
+        });
+        out.push_str(&unpacked);
+        out.push('\n');
+    }
+    out
+}
+
+#[cfg(test)]
+mod packer_tests {
+    use super::unpack_packer_scripts;
+    #[test]
+    fn test_unpack_packer_basic() {
+        let s = r#"eval(function(p,a,c,k,e,d){return p}('1.0({"k":"abc"});',2,2,'start|ReaderBlob'.split('|'),0,{}))"#;
+        let out = unpack_packer_scripts(s);
+        assert!(out.contains("ReaderBlob.start({\"k\":\"abc\"})"), "got: {out}");
+        if let Ok(html) = std::fs::read_to_string("/tmp/lh.html") {
+            let u = unpack_packer_scripts(&html);
+            assert!(!u.is_empty(), "unpacked empty for lh.html");
+            assert!(u.contains("ReaderBlob.start"), "no ReaderBlob.start in unpacked: {}", &u[..u.len().min(300)]);
+        }
+    }
+}

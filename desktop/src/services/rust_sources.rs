@@ -549,8 +549,22 @@ impl RustSourceEngine {
 
 fn group_into_brands(configs: &[SourceConfig]) -> Vec<BrandGroup> {
     let mut map: BTreeMap<String, Vec<SourceConfig>> = BTreeMap::new();
+    let mut host_to_key: HashMap<String, String> = HashMap::new();
     for cfg in configs {
-        let key = normalize_brand_key(&cfg.name, &cfg.base_url);
+        let raw_key = normalize_brand_key(&cfg.name, &cfg.base_url);
+        let host = extract_host(&cfg.base_url)
+            .map(|h| h.strip_prefix("www.").unwrap_or(&h).to_string())
+            .unwrap_or_default();
+        let key = if !host.is_empty() {
+            if let Some(existing) = host_to_key.get(&host) {
+                existing.clone()
+            } else {
+                host_to_key.insert(host, raw_key.clone());
+                raw_key
+            }
+        } else {
+            raw_key
+        };
         map.entry(key).or_default().push(cfg.clone());
     }
 
@@ -609,6 +623,35 @@ fn group_into_brands(configs: &[SourceConfig]) -> Vec<BrandGroup> {
     groups
 }
 
+fn strip_trailing_tld(name: &str) -> String {
+    const TLDS: &[&str] = &[
+        "com", "net", "org", "io", "to", "me", "tv", "gg", "cc", "art", "mobi", "xyz", "club",
+        "live", "app", "info", "biz", "top", "vip", "pro", "site", "online", "fun", "co", "id",
+        "ru", "fr", "es", "jp", "uk", "sh", "ws", "sx", "ac", "ai", "la", "ch", "bz", "re", "li",
+        "eu", "de", "br", "in", "tw", "kr", "vn", "th", "tr", "pl", "cz", "ro", "nl", "se", "no",
+        "fi", "dk", "it", "pt", "ar", "mx", "cl", "pe", "one", "moe", "ink", "lol", "pics", "xxx",
+        "porn", "sexy", "uno", "world", "space", "cloud", "rocks", "tube", "city", "life", "best",
+        "click", "link", "dev", "page", "blog", "store", "shop", "wiki", "today", "zone", "team",
+        "news", "press", "media", "digital", "network", "stream", "video", "games", "su", "im",
+        "pw", "sc", "is", "fm", "ag", "so", "st", "gs", "vg", "ms", "tc", "vc", "gd", "lc", "dm",
+        "as", "tk", "ml", "ga", "cf", "gq", "asia", "lat", "cfd", "sbs", "icu", "buzz", "cam",
+        "work", "fit",
+    ];
+    let mut s = name.trim().to_string();
+    loop {
+        if let Some(dot) = s.rfind('.') {
+            let prefix = s[..dot].trim();
+            let suffix = s[dot + 1..].trim().to_ascii_lowercase();
+            if prefix.len() >= 3 && TLDS.contains(&suffix.as_str()) {
+                s = prefix.to_string();
+                continue;
+            }
+        }
+        break;
+    }
+    s
+}
+
 fn clean_brand_name(raw: &str) -> String {
     let mut s = raw.trim().to_string();
     // Strip trailing parentheticals like "(unoriginal)", "(EN)", "(Clone)", etc.
@@ -627,6 +670,7 @@ fn clean_brand_name(raw: &str) -> String {
         }
         break;
     }
+    s = strip_trailing_tld(&s);
     if s.is_empty() {
         raw.trim().to_string()
     } else {
@@ -636,18 +680,13 @@ fn clean_brand_name(raw: &str) -> String {
 
 fn normalize_brand_key(name: &str, base_url: &str) -> String {
     let cleaned = clean_brand_name(name);
-    let slug: String = cleaned
+    let collapsed: String = cleaned
         .to_ascii_lowercase()
         .chars()
-        .map(|c| if c.is_ascii_alphanumeric() { c } else { '_' })
+        .filter(|c| c.is_ascii_alphanumeric())
         .collect();
-    let trimmed = slug
-        .split('_')
-        .filter(|p| !p.is_empty())
-        .collect::<Vec<_>>()
-        .join("_");
-    if !trimmed.is_empty() {
-        trimmed
+    if !collapsed.is_empty() {
+        collapsed
     } else {
         extract_host(base_url)
             .unwrap_or_else(|| "source".into())

@@ -1428,11 +1428,12 @@ pub(crate) mod native {
     }
 
     pub fn build(builder: wry::WebViewBuilder<'_>, width: f64, height: f64) -> wry::Result<WebView> {
-        let host_win = gtk::OffscreenWindow::new();
+        let host_win = gtk::Window::new(gtk::WindowType::Toplevel);
         host_win.set_default_size(width as i32, height as i32);
         let vbox = gtk::Box::new(gtk::Orientation::Vertical, 0);
         host_win.add(&vbox);
-        host_win.show_all();
+        vbox.show();
+        host_win.realize();
 
         let view = builder.build_gtk(&vbox)?;
         {
@@ -1576,37 +1577,25 @@ pub(crate) mod native {
     }
 
     pub fn present(wv: &WebView, title: &str, on_close: impl Fn() + 'static) {
-        let widget: gtk::Widget = wv.webview().upcast();
-        if DETACHED_WINDOWS.with(|list| list.borrow().iter().any(|entry| entry.0 == widget)) {
-            return;
-        }
-        let Some(origin_box) = widget.parent().and_then(|p| p.downcast::<gtk::Box>().ok()) else {
+        let Some(win) = root_gtk_window(wv) else {
             return;
         };
-        let popup = gtk::Window::new(gtk::WindowType::Toplevel);
-        popup.set_title(title);
-        popup.set_default_size(widget.allocated_width().max(1), widget.allocated_height().clamp(1, 800));
-        let layout = gtk::Box::new(gtk::Orientation::Vertical, 0);
-        popup.add(&layout);
-        let _ = wv.reparent(&layout);
-        popup.connect_delete_event(move |_, _| {
+        if win.is_visible() {
+            win.present();
+            return;
+        }
+        win.set_title(title);
+        win.connect_delete_event(move |_, _| {
             on_close();
             glib::Propagation::Stop
         });
-        popup.show_all();
-        popup.present();
-        DETACHED_WINDOWS.with(|list| list.borrow_mut().push((widget, popup, origin_box)));
+        win.show_all();
+        win.present();
     }
 
     pub fn conceal_window(wv: &WebView) {
-        let widget: gtk::Widget = wv.webview().upcast();
-        let removed = DETACHED_WINDOWS.with(|list| {
-            let mut entries = list.borrow_mut();
-            entries.iter().position(|e| e.0 == widget).map(|pos| entries.remove(pos))
-        });
-        if let Some((_, popup, origin_box)) = removed {
-            let _ = wv.reparent(&origin_box);
-            unsafe { popup.destroy() };
+        if let Some(win) = root_gtk_window(wv) {
+            win.hide();
         }
     }
 

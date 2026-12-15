@@ -15,8 +15,9 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 const GATE_CLEAR_PROBE_JS: &str = r#"(() => {
-  const gated = /just a moment|attention required|un instant/i.test(document.title || '')
-    || !!document.querySelector('[name="cf-turnstile-response"], #cf-challenge-running, #challenge-stage, #challenge-form, #challenge-running');
+  const gated = /just a moment|attention required|un instant|security check/i.test(document.title || '')
+    || location.pathname.startsWith('/@waf/challenge')
+    || !!document.querySelector('[name="cf-turnstile-response"], #cf-challenge-running, #challenge-stage, #challenge-form, #challenge-running, script[src*="challenges.cloudflare.com/turnstile"]');
   return document.readyState === 'complete' && !gated && !!document.body && document.body.innerText.trim().length > 0;
 })()"#;
 
@@ -26,7 +27,7 @@ const PILL_SHOW_AT: Duration = Duration::from_secs(2);
 
 enum OverlayMode {
     Clearance(oneshot::Sender<bool>),
-    ManualAuth,
+    ManualAuth(Option<Box<dyn FnOnce(&mut App) + Send>>),
 }
 
 pub struct HealthProbe {
@@ -78,7 +79,24 @@ pub fn browse(cx: &mut App, host: Arc<JvmBridge>, url: String, user_agent: Strin
         url,
         user_agent,
         "Solve captcha or sign in, then close this",
-        OverlayMode::ManualAuth,
+        OverlayMode::ManualAuth(None),
+    );
+}
+
+pub fn browse_with_retry(
+    cx: &mut App,
+    host: Arc<JvmBridge>,
+    url: String,
+    user_agent: String,
+    on_done: impl FnOnce(&mut App) + Send + 'static,
+) {
+    open_overlay(
+        cx,
+        host,
+        url,
+        user_agent,
+        "Solve captcha or sign in, then close this",
+        OverlayMode::ManualAuth(Some(Box::new(on_done))),
     );
 }
 
@@ -147,7 +165,7 @@ impl HealthProbe {
         cx: &mut Context<Self>,
     ) -> Self {
         crate::webviews::native::stay_resident(&webview);
-        let manual = matches!(mode, OverlayMode::ManualAuth);
+        let manual = matches!(mode, OverlayMode::ManualAuth(_));
         let host_label = url
             .split("//")
             .nth(1)
@@ -162,9 +180,9 @@ impl HealthProbe {
         let closed_watch = closed.clone();
 
         cx.spawn_in(window, async move |weak, cx| {
-            let mut waiter = match mode {
-                OverlayMode::Clearance(tx) => Some(tx),
-                OverlayMode::ManualAuth => None,
+            let (mut waiter, mut on_manual_done) = match mode {
+                OverlayMode::Clearance(tx) => (Some(tx), None),
+                OverlayMode::ManualAuth(cb) => (None, cb),
             };
 
             let mut baseline_tokens: Option<Vec<String>> = None;
@@ -233,6 +251,18 @@ impl HealthProbe {
 
                 if manual {
                     captured_cookies = jar;
+                    let ua_sink = user_agent.is_empty().then(|| ua_holder.clone());
+                    if let Some(slot) = ua_sink {
+                        let _ = weak.update(cx, |view: &mut HealthProbe, _| {
+                            if let Some(wv) = view.webview.as_ref() {
+                                let _ = wv.evaluate_script_with_callback("navigator.userAgent", move |val| {
+                                    if let Ok(parsed) = serde_json::from_str::<String>(&val) {
+                                        *slot.lock().unwrap() = parsed;
+                                    }
+                                });
+                            }
+                        });
+                    }
                     continue;
                 }
 
@@ -284,7 +314,7 @@ impl HealthProbe {
                 });
 
                 let fresh_token = cf_tokens.iter().any(|tok| !initial.contains(tok));
-                if !fresh_token && steady_ticks < 2 {
+                if steady_ticks == 0 || (!fresh_token && steady_ticks < 2) {
                     continue;
                 }
 
@@ -306,8 +336,17 @@ impl HealthProbe {
                 return;
             }
 
+            let effective_ua = ua_holder.lock().unwrap().clone();
+            if !effective_ua.is_empty() {
+                let _ = host
+                    .call("setUserAgent", serde_json::json!({ "url": url, "userAgent": effective_ua }))
+                    .await;
+            }
             let raw_cookies = captured_cookies.iter().map(|c| c.to_string()).collect();
             let _ = host.push_host_cookies(&url, raw_cookies).await;
+            if let Some(cb) = on_manual_done.take() {
+                let _ = cx.update(|_, cx| cb(cx));
+            }
         })
         .detach();
 

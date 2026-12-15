@@ -23,7 +23,7 @@ use std::time::{Duration, Instant};
 const STRIP_MAX_WIDTH: f32 = 900.0;
 const KEY_SCROLL_PX: f32 = 120.0;
 const WHEEL_SCROLL_PX: f32 = 100.0;
-const MAX_ACTIVE_DECODES: usize = 2;
+const MAX_ACTIVE_DECODES: usize = 1;
 const MAX_BYTE_PREFETCHES: usize = 3;
 
 #[derive(Clone, Copy, PartialEq, Debug)]
@@ -96,6 +96,9 @@ pub struct ChapterReader {
     deferred_drops: Vec<Arc<RenderImage>>,
     prefetch_throttled: bool,
     page_ratios: std::collections::HashMap<usize, f32>,
+    pending_scroll: Option<(usize, f32)>,
+    last_persisted_scroll: f32,
+    scroll_save_seq: u64,
 }
 
 impl EventEmitter<ReaderSignal> for ChapterReader {}
@@ -119,6 +122,18 @@ impl ChapterReader {
         let reader_mode = if is_vertical { Mode::Vertical } else { Mode::Paged };
         let is_rtl = cfg.rtl_layout;
         let vp = crate::titlebar::viewport(window);
+        let initial_scroll = {
+            let m_url = item["url"].as_str().unwrap_or_default();
+            let ch_url = list
+                .get(index)
+                .and_then(|c| c["url"].as_str())
+                .unwrap_or_default();
+            st.read(cx)
+                .get(&src.id, m_url)
+                .and_then(|e| e.progress.as_ref())
+                .filter(|p| p.ep_url == ch_url && p.page == page && p.scroll > 0.5)
+                .map(|p| (page, p.scroll))
+        };
 
         let mut instance = Self {
             source: src,
@@ -156,6 +171,9 @@ impl ChapterReader {
             deferred_drops: Vec::new(),
             prefetch_throttled: false,
             page_ratios: std::collections::HashMap::new(),
+            pending_scroll: initial_scroll,
+            last_persisted_scroll: initial_scroll.map_or(0.0, |(_, s)| s),
+            scroll_save_seq: 0,
         };
 
         if instance.store.read(cx).prefs().auto_fullscreen && !window.is_fullscreen() {
@@ -179,6 +197,9 @@ impl ChapterReader {
     }
 
     pub fn evict_all_pages(&mut self, window: Option<&mut Window>, cx: &mut Context<Self>) {
+        if !self.pages.is_empty() {
+            self.persist_progress(cx);
+        }
         let cache_keys: Vec<String> = (0..self.pages.len()).map(|idx| self.cache_key(idx)).collect();
         let mut evicted: Vec<_> = self.cache.update(cx, |img_cache, _| {
             cache_keys
@@ -258,7 +279,7 @@ impl ChapterReader {
                         .await;
                     let keep_going = weak
                         .update(cx, |this, cx| {
-                            if this.glide_delta.abs() < 0.5 {
+                            if this.glide_delta.abs() < 1.0 {
                                 this.glide_delta = 0.0;
                                 false
                             } else {
@@ -383,10 +404,14 @@ impl ChapterReader {
         }
         self.page_ix = start_at.min(self.pages.len() - 1);
         self.strip_list.reset(self.pages.len() + 1);
-        if self.page_ix > 0 {
+        let init_offset = self
+            .pending_scroll
+            .filter(|(p, _)| *p == self.page_ix)
+            .map_or(0.0, |(_, s)| s);
+        if self.page_ix > 0 || init_offset > 0.0 {
             self.strip_list.scroll_to(ListOffset {
                 item_ix: self.page_ix,
-                offset_in_item: px(0.0),
+                offset_in_item: px(init_offset),
             });
         }
         self.status_text = "Loading page…".into();
@@ -677,6 +702,15 @@ impl ChapterReader {
                         view.deferred_drops.extend(evicted);
                         if view.mode == Mode::Vertical {
                             view.strip_list.remeasure_items(page_ix..page_ix + 1);
+                            if let Some((target_pg, scroll_px)) = view.pending_scroll {
+                                if target_pg == page_ix {
+                                    view.strip_list.scroll_to(ListOffset {
+                                        item_ix: page_ix,
+                                        offset_in_item: px(scroll_px),
+                                    });
+                                    view.pending_scroll = None;
+                                }
+                            }
                         }
                     }
                     Ok(_) => {}
@@ -702,12 +736,26 @@ impl ChapterReader {
         }
         let ch = &self.chapters[self.chapter_ix];
         let completed = !self.pages.is_empty() && self.page_ix + 1 >= self.pages.len();
+        let scroll_offset = if self.mode == Mode::Vertical {
+            let live = f32::from(self.strip_list.logical_scroll_top().offset_in_item).max(0.0);
+            if live == 0.0 {
+                self.pending_scroll
+                    .filter(|(p, _)| *p == self.page_ix)
+                    .map_or(0.0, |(_, s)| s)
+            } else {
+                live
+            }
+        } else {
+            0.0
+        };
+        self.last_persisted_scroll = scroll_offset;
         let progress = ReadCursor {
             ep_url: ch["url"].as_str().unwrap_or_default().to_string(),
             ep_title: ch["name"].as_str().unwrap_or("Chapter").to_string(),
             page: self.page_ix,
             pages: self.pages.len(),
             at: epoch_ms(),
+            scroll: scroll_offset,
         };
         let (source, manga, chapters) = (
             self.source.clone(),
@@ -1766,7 +1814,7 @@ impl Render for ChapterReader {
             self.glide_stamp = now;
             self.strip_list.scroll_by(px(step));
             self.glide_delta -= step;
-            if self.glide_delta.abs() < 0.5 {
+            if self.glide_delta.abs() < 1.0 {
                 self.glide_delta = 0.0;
             }
         }
@@ -1787,14 +1835,33 @@ impl Render for ChapterReader {
                 .strip_list
                 .bounds_for_item(count)
                 .is_some_and(|b| b.bottom() <= self.strip_list.viewport_bounds().bottom() + px(1.0));
+            let top = self.strip_list.logical_scroll_top();
             let visible_top = if at_bottom {
                 count - 1
             } else {
-                self.strip_list.logical_scroll_top().item_ix.min(count - 1)
+                top.item_ix.min(count - 1)
             };
             if visible_top != self.page_ix {
                 self.page_ix = visible_top;
+                self.pending_scroll = None;
                 self.sync_window(Some(window), cx);
+            } else if self.pending_scroll.is_none() {
+                let cur_scroll = f32::from(top.offset_in_item).max(0.0);
+                if (cur_scroll - self.last_persisted_scroll).abs() >= 12.0 {
+                    self.scroll_save_seq = self.scroll_save_seq.wrapping_add(1);
+                    let seq = self.scroll_save_seq;
+                    cx.spawn(async move |this, cx| {
+                        cx.background_executor()
+                            .timer(Duration::from_millis(1200))
+                            .await;
+                        let _ = this.update(cx, |view, cx| {
+                            if view.scroll_save_seq == seq && !view.pages.is_empty() {
+                                view.persist_progress(cx);
+                            }
+                        });
+                    })
+                    .detach();
+                }
             }
         }
 
