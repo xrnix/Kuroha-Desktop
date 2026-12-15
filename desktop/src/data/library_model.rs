@@ -136,6 +136,8 @@ pub struct ReadCursor {
     pub page: usize,
     pub pages: usize,
     pub at: i64,
+    #[serde(default)]
+    pub scroll: f32,
 }
 
 impl LibraryEntry {
@@ -507,6 +509,8 @@ pub struct AppPrefs {
     pub discord_app_id: String,
     #[serde(default)]
     pub discord_allow_nsfw: bool,
+    #[serde(default)]
+    pub surprise_nsfw: bool,
     #[serde(default = "default_true")]
     pub detect_reader_mode: bool,
     #[serde(default = "default_true")]
@@ -547,10 +551,18 @@ pub struct AppPrefs {
     pub gdrive_sync_categories: bool,
     #[serde(default = "default_true")]
     pub gdrive_sync_bookmarks: bool,
+    #[serde(default = "default_true")]
+    pub gdrive_sync_tracking: bool,
+    #[serde(default = "default_true")]
+    pub gdrive_sync_sources: bool,
     #[serde(default)]
     pub gdrive_last_sync: i64,
     #[serde(default)]
+    pub gdrive_last_upload_hash: String,
+    #[serde(default)]
     pub gdrive_merged_md5s: HashMap<String, String>,
+    #[serde(default)]
+    pub gdrive_tombstones: Vec<crate::data::gdrive_sync::RTombstone>,
 }
 
 fn default_true() -> bool {
@@ -655,6 +667,24 @@ pub enum SyncState {
     Failed(String),
 }
 
+#[derive(Clone)]
+pub struct GDriveSyncInput {
+    pub client_id: String,
+    pub client_secret: String,
+    pub device_id: String,
+    pub flags: crate::data::gdrive_sync::GDriveContentFlags,
+    pub merged_md5s: HashMap<String, String>,
+    pub last_upload_hash: String,
+    pub entries: HashMap<String, LibraryEntry>,
+    pub categories: Vec<ShelfCategory>,
+    pub enabled_sources: Vec<String>,
+    pub tombstones: Vec<crate::data::gdrive_sync::RTombstone>,
+    pub source_catalog: Vec<crate::data::gdrive_sync::SourceCatalogEntry>,
+    pub prefer_rust: bool,
+    pub force_full_merge: bool,
+    pub data_dir: PathBuf,
+}
+
 pub struct LibraryStore {
     path: PathBuf,
     db: Arc<Mutex<db::SqliteStore>>,
@@ -665,10 +695,14 @@ pub struct LibraryStore {
     pub sync_status: SyncState,
     pub gdrive_status: SyncState,
     pub gdrive_note: String,
+    gdrive_dirty_seq: u64,
+    gdrive_synced_seq: u64,
+    gdrive_in_flight_seq: u64,
     pub track_error: Option<String>,
     pub update: Option<crate::update::ReleaseInfo>,
     pub update_note: &'static str,
     undo_stack: Vec<UndoRecord>,
+    source_catalog: Vec<crate::data::gdrive_sync::SourceCatalogEntry>,
 }
 
 pub fn epoch_ms() -> i64 {
@@ -790,10 +824,14 @@ impl LibraryStore {
                 SyncState::Idle
             },
             gdrive_note: String::new(),
+            gdrive_dirty_seq: 0,
+            gdrive_synced_seq: 0,
+            gdrive_in_flight_seq: 0,
             track_error: None,
             update: None,
             update_note: "",
             undo_stack: Vec::new(),
+            source_catalog: Vec::new(),
         }
     }
 
@@ -890,9 +928,190 @@ impl LibraryStore {
         &self.data.series
     }
 
+    fn record_tombstone(&mut self, table: &str, key: String, v: i64) {
+        if self.data.prefs.gdrive_email.is_empty() {
+            return;
+        }
+        let cutoff = v.saturating_sub(crate::data::gdrive_sync::TOMBSTONE_TTL_MS);
+        self.data.prefs.gdrive_tombstones.retain(|t| {
+            t.v >= cutoff && !(t.table == table && t.key == key)
+        });
+        self.data.prefs.gdrive_tombstones.push(crate::data::gdrive_sync::RTombstone {
+            table: table.to_string(),
+            key,
+            v,
+        });
+    }
+
+    pub fn update_source_catalog(
+        &mut self,
+        entries: Vec<crate::data::gdrive_sync::SourceCatalogEntry>,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if entries.is_empty() {
+            return false;
+        }
+        self.source_catalog = entries;
+        let prefer_rust = self.data.prefs.source_engine.uses_rust();
+        let mapper = crate::data::gdrive_sync::SourceMapper::new(&self.source_catalog, prefer_rust);
+        let mut changed = false;
+        let mut enabled_added = false;
+        for s in &mut self.data.series {
+            let is_numeric = !s.source.is_empty() && s.source.bytes().all(|b| b.is_ascii_digit());
+            let stale_rust = s.source.starts_with("rs:") && !mapper.contains_id(&s.source);
+            let needs_remap = s.source.starts_with("MIHON_")
+                || stale_rust
+                || (prefer_rust && is_numeric)
+                || (s.source != "local" && !s.source.starts_with("rs:") && !is_numeric);
+            if needs_remap {
+                let url = s.url().to_string();
+                let public_url = s
+                    .manga
+                    .get("_gd_public_url")
+                    .or_else(|| s.manga.get("publicUrl"))
+                    .or_else(|| s.manga.get("public_url"))
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("");
+                let (mapped_id, mapped_label) = mapper.to_desktop_source(&s.source, &url, public_url);
+                if !mapped_id.is_empty() && mapped_id != s.source {
+                    s.source = mapped_id;
+                    if !mapped_label.is_empty() {
+                        s.origin_label = mapped_label;
+                    }
+                    changed = true;
+                }
+            }
+            if let Some(obj) = s.manga.as_object_mut() {
+                let missing_camel = obj
+                    .get("thumbnailUrl")
+                    .and_then(|v| v.as_str())
+                    .is_none_or(str::is_empty);
+                if missing_camel {
+                    if let Some(snake) = obj
+                        .get("thumbnail_url")
+                        .and_then(|v| v.as_str())
+                        .filter(|v| !v.is_empty())
+                        .map(str::to_string)
+                    {
+                        obj.insert("thumbnailUrl".into(), serde_json::json!(snake));
+                        changed = true;
+                    }
+                }
+            }
+            if let Some(rest) = s.source.strip_prefix("rs:") {
+                let brand = rest.split("::").next().unwrap_or(rest).trim();
+                if !brand.is_empty() && !self.data.prefs.enabled_rust_sources.iter().any(|b| b == brand) {
+                    self.data.prefs.enabled_rust_sources.push(brand.to_string());
+                    enabled_added = true;
+                    changed = true;
+                }
+            }
+        }
+        // Deduplicate any rows that now share the same (source, normalized url) after remapping.
+        let mut dedup: Vec<LibraryEntry> = Vec::with_capacity(self.data.series.len());
+        let mut idx_by_key: HashMap<(String, String), usize> = HashMap::new();
+        let orig_len = self.data.series.len();
+        for s in self.data.series.drain(..) {
+            let key = (s.source.clone(), s.url().trim_end_matches('/').to_ascii_lowercase());
+            if let Some(&pos) = idx_by_key.get(&key) {
+                let dst = &mut dedup[pos];
+                dst.pinned |= s.pinned;
+                dst.added_at = dst.added_at.min(s.added_at);
+                for sh in s.shelves {
+                    if !dst.shelves.contains(&sh) {
+                        dst.shelves.push(sh);
+                    }
+                }
+                let dst_at = dst.progress.as_ref().map_or(0, |p| p.at);
+                let src_at = s.progress.as_ref().map_or(0, |p| p.at);
+                if src_at > dst_at {
+                    dst.progress = s.progress;
+                }
+                for (k, v) in s.marks {
+                    dst.marks.entry(k).or_insert(v);
+                }
+                changed = true;
+            } else {
+                idx_by_key.insert(key, dedup.len());
+                dedup.push(s);
+            }
+        }
+        self.data.series = dedup;
+        if self.data.series.len() != orig_len {
+            changed = true;
+        }
+        if changed {
+            self.queue_flush(cx);
+            cx.notify();
+        }
+        enabled_added
+    }
+
     pub fn mutate_entries<T>(&mut self, cx: &mut Context<Self>, f: impl FnOnce(&mut Vec<LibraryEntry>) -> T) -> T {
+        let track_tombstones = !self.data.prefs.gdrive_email.is_empty();
+        let before_pinned: HashMap<(String, String), (Vec<i64>, Option<i64>)> = if track_tombstones {
+            self.data
+                .series
+                .iter()
+                .filter(|e| e.pinned)
+                .map(|e| {
+                    let gd_id = e.manga.get("_gd_id").and_then(|v| v.as_i64()).filter(|&id| id != 0);
+                    ((e.source.clone(), e.url().to_string()), (e.shelves.clone(), gd_id))
+                })
+                .collect()
+        } else {
+            HashMap::new()
+        };
+        let shelf_uids: HashMap<i64, String> = if track_tombstones {
+            self.data
+                .shelves
+                .iter()
+                .map(|c| (c.order, crate::data::gdrive_sync::category_uid_for(c)))
+                .collect()
+        } else {
+            HashMap::new()
+        };
+
         let res = f(&mut self.data.series);
         self.data.series.retain(LibraryEntry::is_retained);
+
+        if track_tombstones && !before_pinned.is_empty() {
+            let ts = epoch_ms();
+            let after_pinned: HashMap<(String, String), Vec<i64>> = self
+                .data
+                .series
+                .iter()
+                .filter(|e| e.pinned)
+                .map(|e| ((e.source.clone(), e.url().to_string()), e.shelves.clone()))
+                .collect();
+            for ((src, url), (old_shelves, gd_id)) in before_pinned {
+                let mid = gd_id.unwrap_or_else(|| crate::data::gdrive_sync::stable_manga_id(&src, &url));
+                match after_pinned.get(&(src, url)) {
+                    None => {
+                        if old_shelves.is_empty() {
+                            self.record_tombstone("favourites", format!("{mid}:cat_default"), ts);
+                        } else {
+                            for ord in old_shelves {
+                                if let Some(uid) = shelf_uids.get(&ord) {
+                                    self.record_tombstone("favourites", format!("{mid}:{uid}"), ts);
+                                }
+                            }
+                        }
+                    }
+                    Some(new_shelves) => {
+                        for ord in old_shelves {
+                            if !new_shelves.contains(&ord) {
+                                if let Some(uid) = shelf_uids.get(&ord) {
+                                    self.record_tombstone("favourites", format!("{mid}:{uid}"), ts);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        self.gdrive_dirty_seq = self.gdrive_dirty_seq.wrapping_add(1);
         self.queue_flush(cx);
         cx.notify();
         res
@@ -904,7 +1123,13 @@ impl LibraryStore {
 
     pub fn drop_history_entry(&mut self, source: &str, url: &str, cx: &mut Context<Self>) {
         let ts = epoch_ms();
+        let gd_id = self
+            .get(source, url)
+            .and_then(|e| e.manga.get("_gd_id").and_then(|v| v.as_i64()))
+            .filter(|&id| id != 0);
         if let Some(item) = self.mutate_entries(cx, |list| wipe_series_cursor(list, source, url, ts)) {
+            let mid = gd_id.unwrap_or_else(|| crate::data::gdrive_sync::stable_manga_id(source, url));
+            self.record_tombstone("history", mid.to_string(), ts);
             self.undo_stack.push(item);
             self.arm_undo_expiry(cx);
         }
@@ -912,8 +1137,32 @@ impl LibraryStore {
 
     pub fn purge_history(&mut self, cx: &mut Context<Self>) {
         let ts = epoch_ms();
+        let gd_ids: HashMap<(String, String), i64> = self
+            .data
+            .series
+            .iter()
+            .filter_map(|e| {
+                let id = e.manga.get("_gd_id").and_then(|v| v.as_i64()).filter(|&id| id != 0)?;
+                Some(((e.source.clone(), e.url().to_string()), id))
+            })
+            .collect();
         let cleared = self.mutate_entries(cx, |list| wipe_all_cursors(list, ts));
         if !cleared.is_empty() {
+            for rec in &cleared {
+                let mid = match rec {
+                    UndoRecord::ReadCursor { source, url, .. } => gd_ids
+                        .get(&(source.clone(), url.clone()))
+                        .copied()
+                        .unwrap_or_else(|| crate::data::gdrive_sync::stable_manga_id(source, url)),
+                    UndoRecord::Dropped(b) => b
+                        .manga
+                        .get("_gd_id")
+                        .and_then(|v| v.as_i64())
+                        .filter(|&id| id != 0)
+                        .unwrap_or_else(|| crate::data::gdrive_sync::stable_manga_id(&b.source, b.url())),
+                };
+                self.record_tombstone("history", mid.to_string(), ts);
+            }
             self.undo_stack.extend(cleared);
             self.arm_undo_expiry(cx);
         }
@@ -1051,6 +1300,7 @@ impl LibraryStore {
             version: 1,
         });
         self.data.shelves_dirty = true;
+            self.gdrive_dirty_seq = self.gdrive_dirty_seq.wrapping_add(1);
         self.queue_flush(cx);
         cx.notify();
     }
@@ -1059,6 +1309,7 @@ impl LibraryStore {
         if let Some(cat) = self.data.shelves.iter_mut().find(|c| c.order == order) {
             cat.flags = flags;
             self.data.shelves_dirty = true;
+            self.gdrive_dirty_seq = self.gdrive_dirty_seq.wrapping_add(1);
             self.queue_flush(cx);
             cx.notify();
         }
@@ -1097,6 +1348,7 @@ impl LibraryStore {
         if let Some(cat) = self.data.shelves.iter_mut().find(|c| c.order == order) {
             cat.name = label.into();
             self.data.shelves_dirty = true;
+            self.gdrive_dirty_seq = self.gdrive_dirty_seq.wrapping_add(1);
             self.queue_flush(cx);
             cx.notify();
         }
@@ -1121,14 +1373,18 @@ impl LibraryStore {
                 entry.shelves.push(order);
             }
             self.data.shelves_dirty = true;
+            self.gdrive_dirty_seq = self.gdrive_dirty_seq.wrapping_add(1);
             self.queue_flush(cx);
             cx.notify();
         }
     }
 
     fn delete_shelf(&mut self, order: i64) {
-        if let Some(found) = self.data.shelves.iter().find(|c| c.order == order) {
+        if let Some(found) = self.data.shelves.iter().find(|c| c.order == order).cloned() {
             self.data.deleted_categories.push(found.name.to_lowercase());
+            let uid = crate::data::gdrive_sync::category_uid_for(&found);
+            let ts = epoch_ms();
+            self.record_tombstone("favourite_categories", uid, ts);
         }
         self.data.shelves.retain(|c| c.order != order);
         for item in &mut self.data.series {
@@ -1136,6 +1392,7 @@ impl LibraryStore {
         }
         self.data.prefs.nsfw_categories.retain(|o| *o != order);
         self.data.shelves_dirty = true;
+            self.gdrive_dirty_seq = self.gdrive_dirty_seq.wrapping_add(1);
     }
 
     fn reassign_category_order(&mut self, idx: usize, new_order: i64) {
@@ -1147,6 +1404,7 @@ impl LibraryStore {
             }
         }
         self.data.shelves_dirty = true;
+            self.gdrive_dirty_seq = self.gdrive_dirty_seq.wrapping_add(1);
     }
 
     pub(crate) fn shelves_dirty(&self) -> bool {
@@ -1198,6 +1456,7 @@ impl LibraryStore {
         if !shelves.is_empty() {
             self.apply_remote_shelves(shelves, false);
             self.data.shelves_dirty = true;
+            self.gdrive_dirty_seq = self.gdrive_dirty_seq.wrapping_add(1);
         }
     }
 
@@ -1289,19 +1548,23 @@ impl LibraryStore {
         (library_count, chapters_read, history_count, shelves_count)
     }
 
+    pub fn gdrive_dirty_seq(&self) -> u64 {
+        self.gdrive_dirty_seq
+    }
+
+    pub fn has_unsynced_gdrive_changes(&self) -> bool {
+        self.gdrive_dirty_seq > self.gdrive_synced_seq
+    }
+
+    pub fn mark_gdrive_dirty(&mut self) {
+        self.gdrive_dirty_seq = self.gdrive_dirty_seq.wrapping_add(1);
+    }
+
     pub fn prepare_gdrive_sync(
         &mut self,
+        force_full_merge: bool,
         cx: &mut Context<Self>,
-    ) -> Option<(
-        String,
-        String,
-        String,
-        crate::data::gdrive_sync::GDriveContentFlags,
-        HashMap<String, String>,
-        HashMap<String, LibraryEntry>,
-        Vec<ShelfCategory>,
-        PathBuf,
-    )> {
+    ) -> Option<GDriveSyncInput> {
         if matches!(self.gdrive_status, SyncState::Syncing) {
             return None;
         }
@@ -1317,18 +1580,41 @@ impl LibraryStore {
             history: self.data.prefs.gdrive_sync_history,
             categories: self.data.prefs.gdrive_sync_categories,
             bookmarks: self.data.prefs.gdrive_sync_bookmarks,
+            tracking: self.data.prefs.gdrive_sync_tracking,
+            sources: self.data.prefs.gdrive_sync_sources,
         };
         let md5s = self.data.prefs.gdrive_merged_md5s.clone();
+        let last_upload_hash = self.data.prefs.gdrive_last_upload_hash.clone();
         let mut entry_map = HashMap::with_capacity(self.data.series.len());
         for s in &self.data.series {
             entry_map.insert(format!("{}::{}", s.source, s.url()), s.clone());
         }
         let cats = self.data.shelves.clone();
+        let enabled_sources = self.data.prefs.enabled_rust_sources.clone();
+        let tombstones = self.data.prefs.gdrive_tombstones.clone();
+        let source_catalog = self.source_catalog.clone();
+        let prefer_rust = self.data.prefs.source_engine.uses_rust();
         let dir = self.data_dir();
+        self.gdrive_in_flight_seq = self.gdrive_dirty_seq;
         self.gdrive_status = SyncState::Syncing;
         self.gdrive_note.clear();
         cx.notify();
-        Some((cid, csec, dev, flags, md5s, entry_map, cats, dir))
+        Some(GDriveSyncInput {
+            client_id: cid,
+            client_secret: csec,
+            device_id: dev,
+            flags,
+            merged_md5s: md5s,
+            last_upload_hash,
+            entries: entry_map,
+            categories: cats,
+            enabled_sources,
+            tombstones,
+            source_catalog,
+            prefer_rust,
+            force_full_merge,
+            data_dir: dir,
+        })
     }
 
     pub fn finish_gdrive_sync(
@@ -1343,7 +1629,13 @@ impl LibraryStore {
                     history: self.data.prefs.gdrive_sync_history,
                     categories: self.data.prefs.gdrive_sync_categories,
                     bookmarks: self.data.prefs.gdrive_sync_bookmarks,
+                    tracking: self.data.prefs.gdrive_sync_tracking,
+                    sources: self.data.prefs.gdrive_sync_sources,
                 };
+                let prefer_rust = self.data.prefs.source_engine.uses_rust();
+                let mut mapper =
+                    crate::data::gdrive_sync::SourceMapper::new(&self.source_catalog, prefer_rust);
+                mapper.learn_from_replicas(&payload.replicas);
                 let mut entry_map = HashMap::with_capacity(self.data.series.len());
                 for s in self.data.series.drain(..) {
                     entry_map.insert(format!("{}::{}", s.source, s.url()), s);
@@ -1351,12 +1643,17 @@ impl LibraryStore {
                 let (merged_series, merged_cats) = crate::data::gdrive_sync::apply_replicas_to_library(
                     &payload.replicas,
                     &flags,
+                    &mapper,
                     &mut entry_map,
                     &mut self.data.shelves,
+                    &mut self.data.prefs.enabled_rust_sources,
+                    &mut self.data.prefs.gdrive_tombstones,
                 );
                 self.data.series = entry_map.into_values().collect();
                 self.data.prefs.gdrive_merged_md5s = payload.outcome.merged_md5s;
                 self.data.prefs.gdrive_last_sync = payload.outcome.synced_at;
+                self.data.prefs.gdrive_last_upload_hash = payload.outcome.upload_hash;
+                self.gdrive_synced_seq = self.gdrive_synced_seq.max(self.gdrive_in_flight_seq);
                 self.gdrive_status = SyncState::Done(payload.outcome.synced_at);
                 self.gdrive_note = format!(
                     "Uploaded {} series · merged {} updates & {} categories from {} remote replica(s)",
@@ -1615,6 +1912,7 @@ mod tests {
             page,
             pages,
             at,
+            scroll: 0.0,
         }
     }
 

@@ -772,6 +772,7 @@ fn apply_incoming_mode(
             page,
             pages: page + 1,
             at: h.get_i64(wire_tags::ACT_TS),
+            scroll: 0.0,
         }
     });
 
@@ -1676,6 +1677,7 @@ mod tests {
             page: 1,
             pages: 10,
             at: 4000,
+            scroll: 0.0,
         });
         assert!(dirty(s));
         let (out, _) = build_outgoing(s, Some(raw), 5000);
@@ -1859,6 +1861,7 @@ mod tests {
             page: 0,
             pages: 5,
             at: 1,
+            scroll: 0.0,
         });
         let (_, raw) = apply_incoming(&mut list, &m, None, &HashMap::new(), false).unwrap();
         let s = &mut list[0];
@@ -1917,6 +1920,7 @@ mod tests {
             page,
             pages,
             at,
+            scroll: 0.0,
         }
     }
 

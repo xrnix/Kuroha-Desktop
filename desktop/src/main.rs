@@ -553,51 +553,134 @@ impl Root {
         {
             let quit_store = st.clone();
             cx.on_app_quit(move |_root, cx| {
-                quit_store.update(cx, |s, _| s.flush_sync());
-                async {}
+                let pending_sync = quit_store.update(cx, |s, cx| {
+                    s.flush_sync();
+                    let p = s.prefs();
+                    if !p.gdrive_email.is_empty()
+                        && p.gdrive_auto_sync_mins > 0
+                        && s.has_unsynced_gdrive_changes()
+                    {
+                        s.prepare_gdrive_sync(false, cx)
+                    } else {
+                        None
+                    }
+                });
+                let bg = cx.background_executor().clone();
+                async move {
+                    if let Some(input) = pending_sync {
+                        let _ = bg
+                            .spawn(async move {
+                                data::gdrive_sync::perform_sync(
+                                    &input.client_id,
+                                    &input.client_secret,
+                                    &input.device_id,
+                                    &input.flags,
+                                    &input.merged_md5s,
+                                    &input.last_upload_hash,
+                                    &input.entries,
+                                    &input.categories,
+                                    &input.enabled_sources,
+                                    &input.tombstones,
+                                    &input.source_catalog,
+                                    input.prefer_rust,
+                                    input.force_full_merge,
+                                    &input.data_dir,
+                                )
+                            })
+                            .await;
+                    }
+                }
             })
             .detach();
         }
         sync::run(st.clone(), cx);
         {
             let gd_store = st.clone();
-            let should_auto = {
-                let p = gd_store.read(cx).prefs();
-                !p.gdrive_email.is_empty() && p.gdrive_auto_sync_mins > 0
-            };
-            if should_auto {
-                cx.spawn(async move |_, cx| {
-                    loop {
-                        let prep = gd_store.update(cx, |s, cx| {
-                            let p = s.prefs();
-                            if p.gdrive_email.is_empty() || p.gdrive_auto_sync_mins == 0 {
-                                None
-                            } else {
-                                s.prepare_gdrive_sync(cx)
-                            }
-                        });
-                        if let Some((cid, csec, dev, flags, md5s, entries, cats, dir)) = prep {
+            cx.spawn(async move |_, cx| {
+                const DEBOUNCE_SECS: u64 = 20;
+                const TICK_SECS: u64 = 5;
+
+                // Let ExtensionRegistry finish populating source_catalog before first sync.
+                cx.background_executor()
+                    .timer(std::time::Duration::from_secs(5))
+                    .await;
+
+                let mut last_poll = std::time::Instant::now();
+                let mut did_startup = false;
+                let mut last_seen_dirty = gd_store.read_with(cx, |s, _| s.gdrive_dirty_seq());
+                let mut dirty_since: Option<std::time::Instant> = None;
+
+                loop {
+                    let (signed_in, mins, cur_dirty, has_unsynced) = gd_store.read_with(cx, |s, _| {
+                        let p = s.prefs();
+                        (
+                            !p.gdrive_email.is_empty(),
+                            p.gdrive_auto_sync_mins,
+                            s.gdrive_dirty_seq(),
+                            s.has_unsynced_gdrive_changes(),
+                        )
+                    });
+
+                    if cur_dirty != last_seen_dirty {
+                        last_seen_dirty = cur_dirty;
+                        dirty_since = Some(std::time::Instant::now());
+                    }
+
+                    let should_sync = if !signed_in || mins == 0 {
+                        dirty_since = None;
+                        false
+                    } else if !did_startup {
+                        did_startup = true;
+                        true
+                    } else if has_unsynced
+                        && dirty_since
+                            .is_some_and(|t| t.elapsed() >= std::time::Duration::from_secs(DEBOUNCE_SECS))
+                    {
+                        true
+                    } else if mins >= 5
+                        && last_poll.elapsed() >= std::time::Duration::from_secs((mins as u64) * 60)
+                    {
+                        true
+                    } else {
+                        false
+                    };
+
+                    if should_sync {
+                        dirty_since = None;
+                        last_poll = std::time::Instant::now();
+                        let prep = gd_store.update(cx, |s, cx| s.prepare_gdrive_sync(false, cx));
+                        if let Some(input) = prep {
                             let res = cx
                                 .background_executor()
                                 .spawn(async move {
                                     data::gdrive_sync::perform_sync(
-                                        &cid, &csec, &dev, &flags, &md5s, &entries, &cats, &dir,
+                                        &input.client_id,
+                                        &input.client_secret,
+                                        &input.device_id,
+                                        &input.flags,
+                                        &input.merged_md5s,
+                                        &input.last_upload_hash,
+                                        &input.entries,
+                                        &input.categories,
+                                        &input.enabled_sources,
+                                        &input.tombstones,
+                                        &input.source_catalog,
+                                        input.prefer_rust,
+                                        input.force_full_merge,
+                                        &input.data_dir,
                                     )
                                 })
                                 .await;
                             gd_store.update(cx, |s, cx| s.finish_gdrive_sync(res, cx));
                         }
-                        let mins = gd_store.read_with(cx, |s, _| s.prefs().gdrive_auto_sync_mins);
-                        if mins < 15 {
-                            break;
-                        }
-                        cx.background_executor()
-                            .timer(std::time::Duration::from_secs((mins as u64) * 60))
-                            .await;
                     }
-                })
-                .detach();
-            }
+
+                    cx.background_executor()
+                        .timer(std::time::Duration::from_secs(TICK_SECS))
+                        .await;
+                }
+            })
+            .detach();
         }
 
         {
@@ -624,6 +707,10 @@ impl Root {
 
         let mut subs = vec![
             cx.observe(&reg, |root, _, cx| root.reconcile_nsfw_shelves(cx)),
+            cx.observe(&st, |root, _, cx| {
+                root.registry
+                    .update(cx, |r, cx| r.refresh_enabled_rust_sources_if_changed(cx));
+            }),
             cx.subscribe_in(&brw, window, |root, _, ev: &OpenSeries, win, cx| root.show_series_drawer(ev, win, cx)),
             cx.subscribe_in(&glb, window, |root, _, ev: &OpenSeries, win, cx| root.show_series_drawer(ev, win, cx)),
             cx.subscribe_in(&lib, window, |root, _, ev: &OpenSeries, win, cx| root.show_series_drawer(ev, win, cx)),
@@ -941,15 +1028,28 @@ impl Root {
                     !p.gdrive_email.is_empty() && p.gdrive_auto_sync_mins > 0
                 };
                 if auto_on {
-                    if let Some((cid, csec, dev, flags, md5s, entries, cats, dir)) =
-                        gd_store.update(cx, |s, cx| s.prepare_gdrive_sync(cx))
+                    if let Some(input) =
+                        gd_store.update(cx, |s, cx| s.prepare_gdrive_sync(false, cx))
                     {
                         cx.spawn(async move |_, cx| {
                             let res = cx
                                 .background_executor()
                                 .spawn(async move {
                                     data::gdrive_sync::perform_sync(
-                                        &cid, &csec, &dev, &flags, &md5s, &entries, &cats, &dir,
+                                        &input.client_id,
+                                        &input.client_secret,
+                                        &input.device_id,
+                                        &input.flags,
+                                        &input.merged_md5s,
+                                        &input.last_upload_hash,
+                                        &input.entries,
+                                        &input.categories,
+                                        &input.enabled_sources,
+                                        &input.tombstones,
+                                        &input.source_catalog,
+                                        input.prefer_rust,
+                                        input.force_full_merge,
+                                        &input.data_dir,
                                     )
                                 })
                                 .await;

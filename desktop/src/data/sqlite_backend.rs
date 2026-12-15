@@ -29,7 +29,7 @@ const DDL_SCRIPT: &str = concat!(
     "CREATE TABLE IF NOT EXISTS library_entries (\n",
     "  key CLR_TEXT PRIMARY KEY, pos INTEGER NOT NULL, source CLR_TEXT NOT NULL, source_name CLR_TEXT NOT NULL, manga CLR_TEXT NOT NULL,\n",
     "  in_library INTEGER NOT NULL, added_at INTEGER NOT NULL, scanlators_chosen INTEGER NOT NULL, independent_chapters INTEGER NOT NULL,\n",
-    "  history_cleared_at INTEGER NOT NULL, read_url CLR_TEXT, read_name CLR_TEXT, read_page INTEGER, read_pages INTEGER, read_at INTEGER\n",
+    "  history_cleared_at INTEGER NOT NULL, read_url CLR_TEXT, read_name CLR_TEXT, read_page INTEGER, read_pages INTEGER, read_at INTEGER, read_scroll REAL NOT NULL DEFAULT 0.0\n",
     ");\n",
     "CREATE INDEX IF NOT EXISTS series_pos ON library_entries(pos);\n",
     "CREATE TABLE IF NOT EXISTS ep_cache (key CLR_TEXT PRIMARY KEY REFERENCES library_entries(key) ON DELETE CASCADE, list CLR_TEXT NOT NULL);\n",
@@ -188,7 +188,9 @@ fn snapshot_settings(doc: &Data) -> SettingsSnapshot {
         ("gdrive.device_id", Sql::Text(p.gdrive_device_id.clone())),
         ("gdrive.auto_sync_mins", Sql::Integer(p.gdrive_auto_sync_mins as i64)),
         ("gdrive.last_sync", Sql::Integer(p.gdrive_last_sync)),
+        ("gdrive.last_upload_hash", Sql::Text(p.gdrive_last_upload_hash.clone())),
         ("gdrive.merged_md5s", Sql::Text(serde_json::to_string(&p.gdrive_merged_md5s).unwrap_or_else(|_| "{}".into()))),
+        ("gdrive.tombstones", Sql::Text(serde_json::to_string(&p.gdrive_tombstones).unwrap_or_else(|_| "[]".into()))),
     ];
     push_bools!(
         scalars,
@@ -206,12 +208,15 @@ fn snapshot_settings(doc: &Data) -> SettingsSnapshot {
         "auto_clear_read_downloads" => p.auto_clear_read_downloads,
         "discord_rpc" => p.discord_rpc,
         "discord_allow_nsfw" => p.discord_allow_nsfw,
+        "surprise_nsfw" => p.surprise_nsfw,
         "incognito_mode" => p.incognito_mode,
         "reader_warm_tint" => p.reader_warm_tint,
         "gdrive.sync_favourites" => p.gdrive_sync_favourites,
         "gdrive.sync_history" => p.gdrive_sync_history,
         "gdrive.sync_categories" => p.gdrive_sync_categories,
         "gdrive.sync_bookmarks" => p.gdrive_sync_bookmarks,
+        "gdrive.sync_tracking" => p.gdrive_sync_tracking,
+        "gdrive.sync_sources" => p.gdrive_sync_sources,
         "nsfw.all" => n.all,
         "nsfw.mixed" => n.mixed,
         "nsfw.library" => n.library,
@@ -312,8 +317,12 @@ fn hydrate_settings(
     p.gdrive_device_id = get_str("gdrive.device_id", &p.gdrive_device_id);
     p.gdrive_auto_sync_mins = get_i64("gdrive.auto_sync_mins", p.gdrive_auto_sync_mins as i64).max(0) as u32;
     p.gdrive_last_sync = get_i64("gdrive.last_sync", p.gdrive_last_sync);
+    p.gdrive_last_upload_hash = get_str("gdrive.last_upload_hash", &p.gdrive_last_upload_hash);
     if let Ok(map) = serde_json::from_str::<HashMap<String, String>>(&get_str("gdrive.merged_md5s", "{}")) {
         p.gdrive_merged_md5s = map;
+    }
+    if let Ok(list) = serde_json::from_str::<Vec<crate::data::gdrive_sync::RTombstone>>(&get_str("gdrive.tombstones", "[]")) {
+        p.gdrive_tombstones = list;
     }
     p.last_update_check = get_i64("last_update_check", p.last_update_check);
     p.dismissed_update = get_str("dismissed_update", &p.dismissed_update);
@@ -339,12 +348,15 @@ fn hydrate_settings(
         "auto_clear_read_downloads" => p.auto_clear_read_downloads,
         "discord_rpc" => p.discord_rpc,
         "discord_allow_nsfw" => p.discord_allow_nsfw,
+        "surprise_nsfw" => p.surprise_nsfw,
         "incognito_mode" => p.incognito_mode,
         "reader_warm_tint" => p.reader_warm_tint,
         "gdrive.sync_favourites" => p.gdrive_sync_favourites,
         "gdrive.sync_history" => p.gdrive_sync_history,
         "gdrive.sync_categories" => p.gdrive_sync_categories,
         "gdrive.sync_bookmarks" => p.gdrive_sync_bookmarks,
+        "gdrive.sync_tracking" => p.gdrive_sync_tracking,
+        "gdrive.sync_sources" => p.gdrive_sync_sources,
         "nsfw.all" => p.nsfw.all,
         "nsfw.mixed" => p.nsfw.mixed,
         "nsfw.library" => p.nsfw.library,
@@ -465,11 +477,11 @@ fn slice_for_kind(s: &mut LibraryEntry, kind: i64) -> Option<SyncSliceMut<'_>> {
 fn write_series_record(tx: &Transaction, key: &str, pos: usize, s: &LibraryEntry) -> DbResult<()> {
     let prog = s.progress.as_ref();
     tx.prepare_cached(
-        "INSERT INTO library_entries(key, pos, source, source_name, manga, in_library, added_at, scanlators_chosen, independent_chapters, history_cleared_at, read_url, read_name, read_page, read_pages, read_at)
-         VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)
+        "INSERT INTO library_entries(key, pos, source, source_name, manga, in_library, added_at, scanlators_chosen, independent_chapters, history_cleared_at, read_url, read_name, read_page, read_pages, read_at, read_scroll)
+         VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16)
          ON CONFLICT(key) DO UPDATE SET pos = excluded.pos, source = excluded.source, source_name = excluded.source_name, manga = excluded.manga, in_library = excluded.in_library,
             added_at = excluded.added_at, scanlators_chosen = excluded.scanlators_chosen, independent_chapters = excluded.independent_chapters, history_cleared_at = excluded.history_cleared_at,
-            read_url = excluded.read_url, read_name = excluded.read_name, read_page = excluded.read_page, read_pages = excluded.read_pages, read_at = excluded.read_at",
+            read_url = excluded.read_url, read_name = excluded.read_name, read_page = excluded.read_page, read_pages = excluded.read_pages, read_at = excluded.read_at, read_scroll = excluded.read_scroll",
     )?
     .execute(params![
         key,
@@ -487,6 +499,7 @@ fn write_series_record(tx: &Transaction, key: &str, pos: usize, s: &LibraryEntry
         prog.map(|p| p.page as i64),
         prog.map(|p| p.pages as i64),
         prog.map(|p| p.at),
+        prog.map(|p| p.scroll as f64).unwrap_or(0.0),
     ])?;
 
     for tbl in [
@@ -651,6 +664,17 @@ impl SqliteStore {
                 return Err(format!("incompatible database layout {schema_ver}, expected {DB_LAYOUT_VERSION}").into());
             }
             db.execute_batch(DDL_SCRIPT)?;
+            let has_read_scroll: bool = db
+                .prepare("PRAGMA table_info(library_entries)")?
+                .query_map([], |row| row.get::<_, String>(1))?
+                .filter_map(Result::ok)
+                .any(|col| col == "read_scroll");
+            if !has_read_scroll {
+                db.execute(
+                    "ALTER TABLE library_entries ADD COLUMN read_scroll REAL NOT NULL DEFAULT 0.0",
+                    [],
+                )?;
+            }
             db.pragma_update(None, "user_version", DB_LAYOUT_VERSION)?;
             self.conn = Some(db);
         }
@@ -733,7 +757,7 @@ impl SqliteStore {
         {
             let mut stmt = conn.prepare(
                 "SELECT s.key, s.source, s.source_name, s.manga, s.in_library, s.added_at, s.scanlators_chosen, s.independent_chapters, s.history_cleared_at,
-                        s.read_url, s.read_name, s.read_page, s.read_pages, s.read_at, c.list
+                        s.read_url, s.read_name, s.read_page, s.read_pages, s.read_at, s.read_scroll, c.list
                  FROM library_entries s LEFT JOIN ep_cache c ON c.key = s.key ORDER BY s.pos",
             )?;
             let rows = stmt.query_map([], |row| {
@@ -750,9 +774,10 @@ impl SqliteStore {
                         page: row.get::<_, i64>(11)? as usize,
                         pages: row.get::<_, i64>(12)? as usize,
                         at: row.get(13)?,
+                        scroll: row.get::<_, Option<f64>>(14)?.unwrap_or(0.0) as f32,
                     });
                 }
-                Ok((row.get::<_, String>(0)?, row.get::<_, String>(3)?, row.get::<_, Option<String>>(14)?, entry))
+                Ok((row.get::<_, String>(0)?, row.get::<_, String>(3)?, row.get::<_, Option<String>>(15)?, entry))
             })?;
 
             for row in rows {
@@ -1008,6 +1033,7 @@ mod tests {
             page: 2,
             pages: 9,
             at: 100,
+            scroll: 0.0,
         });
         a.marks.insert("/a/c0".into(), true);
         d.series = vec![a, series("/b", 3), series("", 0), series("", 2)];
@@ -1064,6 +1090,7 @@ mod tests {
                 page: 4,
                 pages: 20,
                 at: 12,
+                scroll: 125.5,
             }),
             muted_groups: vec!["Group".into(), "Other".into()],
             groups_locked: true,
@@ -1132,6 +1159,7 @@ mod tests {
                 discord_rpc: true,
                 discord_app_id: "123456789".into(),
                 discord_allow_nsfw: true,
+                surprise_nsfw: true,
                 detect_reader_mode: true,
                 chapter_change_toast: true,
                 download_slowdown: true,

@@ -6,12 +6,16 @@
 //! library entries, categories, reading history, and bookmarks seamlessly without overwriting each
 //! other.
 
-use crate::store::{LibraryEntry, ReadCursor, ShelfCategory, epoch_ms};
+use crate::store::{
+    LibraryEntry, ReadCursor, SHELF_FLAG_AUTO_DOWNLOAD, SHELF_FLAG_HIDDEN,
+    SHELF_FLAG_SKIP_UPDATES, ShelfCategory, TrackerLink, epoch_ms,
+};
 use flate2::Compression;
 use flate2::read::GzDecoder;
 use flate2::write::GzEncoder;
 use serde::{Deserialize, Serialize};
-use serde_json::json;
+use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
 use std::collections::{HashMap, HashSet};
 use std::io::{Read, Write};
 use std::net::TcpListener;
@@ -34,6 +38,7 @@ pub const REPLICA_SCHEMA: i32 = 3;
 const REPLICA_PREFIX: &str = "replica_";
 const REPLICA_SUFFIX: &str = ".json.gz";
 const LEGACY_NAME: &str = "kuroha_sync.json";
+pub const TOMBSTONE_TTL_MS: i64 = 180 * 24 * 60 * 60 * 1000;
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct GDriveContentFlags {
@@ -41,6 +46,10 @@ pub struct GDriveContentFlags {
     pub history: bool,
     pub categories: bool,
     pub bookmarks: bool,
+    #[serde(default = "default_true_val")]
+    pub tracking: bool,
+    #[serde(default = "default_true_val")]
+    pub sources: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -59,7 +68,17 @@ pub struct GDriveSyncOutcome {
     pub uploaded_series: usize,
     pub remote_replicas: usize,
     pub merged_md5s: HashMap<String, String>,
+    pub upload_hash: String,
     pub synced_at: i64,
+}
+
+#[derive(Clone, Debug)]
+pub struct SyncedDevice {
+    pub file_id: String,
+    pub device_id: String,
+    pub device_name: String,
+    pub modified_at: String,
+    pub is_current_device: bool,
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
@@ -68,6 +87,8 @@ pub struct Replica {
     pub schema: i32,
     #[serde(default, rename = "device")]
     pub device_id: String,
+    #[serde(default)]
+    pub device_name: String,
     #[serde(default)]
     pub content: Vec<String>,
     #[serde(default)]
@@ -81,11 +102,41 @@ pub struct Replica {
     #[serde(default)]
     pub bookmarks: Vec<RBookmark>,
     #[serde(default)]
+    pub scrobblings: Vec<RScrobbling>,
+    #[serde(default)]
+    pub stats: Vec<RStats>,
+    #[serde(default)]
+    pub feed: Vec<RFeed>,
+    #[serde(default)]
+    pub manga_prefs: Vec<RMangaPrefs>,
+    #[serde(default)]
+    pub prefs: Vec<RPref>,
+    #[serde(default)]
+    pub sources: Vec<RSource>,
+    #[serde(default)]
     pub tombstones: Vec<RTombstone>,
+    #[serde(default)]
+    pub source_presets: Vec<RSourcePreset>,
+    #[serde(default)]
+    pub installed_extensions: Vec<RInstalledExtension>,
+    #[serde(default)]
+    pub sandboxed_extensions: Option<bool>,
+    #[serde(default)]
+    pub hidden_images: Vec<RHiddenImage>,
 }
 
 fn default_schema() -> i32 {
     REPLICA_SCHEMA
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct TagBackup {
+    #[serde(default)]
+    pub key: String,
+    #[serde(default)]
+    pub title: String,
+    #[serde(default)]
+    pub source: String,
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
@@ -113,6 +164,8 @@ pub struct MangaBackup {
     pub authors: Option<String>,
     #[serde(default)]
     pub source: String,
+    #[serde(default)]
+    pub tags: Vec<TagBackup>,
 }
 
 fn default_rating() -> f32 {
@@ -210,7 +263,7 @@ pub struct RBookmark {
     pub v: i64,
 }
 
-#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RTombstone {
     #[serde(default)]
     pub table: String,
@@ -218,6 +271,629 @@ pub struct RTombstone {
     pub key: String,
     #[serde(default)]
     pub v: i64,
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct RScrobbling {
+    #[serde(default)]
+    pub scrobbler: i32,
+    #[serde(default)]
+    pub id: i32,
+    #[serde(default)]
+    pub manga_id: i64,
+    #[serde(default)]
+    pub target_id: i64,
+    #[serde(default)]
+    pub status: Option<String>,
+    #[serde(default)]
+    pub chapter: i32,
+    #[serde(default)]
+    pub comment: Option<String>,
+    #[serde(default)]
+    pub rating: f32,
+    #[serde(default)]
+    pub v: i64,
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct RStats {
+    #[serde(default)]
+    pub manga_id: i64,
+    #[serde(default)]
+    pub started_at: i64,
+    #[serde(default)]
+    pub duration: i64,
+    #[serde(default)]
+    pub pages: i32,
+    #[serde(default)]
+    pub chapters: i32,
+    #[serde(default)]
+    pub v: i64,
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct RFeed {
+    #[serde(default)]
+    pub manga_id: i64,
+    #[serde(default)]
+    pub chapters: String,
+    #[serde(default)]
+    pub chapter_ids: String,
+    #[serde(default)]
+    pub created_at: i64,
+    #[serde(default, rename = "unread")]
+    pub is_unread: bool,
+    #[serde(default)]
+    pub v: i64,
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct RMangaPrefs {
+    #[serde(default)]
+    pub manga_id: i64,
+    #[serde(default)]
+    pub mode: i32,
+    #[serde(default)]
+    pub cf_brightness: f32,
+    #[serde(default)]
+    pub cf_contrast: f32,
+    #[serde(default)]
+    pub cf_invert: bool,
+    #[serde(default)]
+    pub cf_grayscale: bool,
+    #[serde(default, rename = "cf_book")]
+    pub cf_book_effect: bool,
+    #[serde(default)]
+    pub title_override: Option<String>,
+    #[serde(default)]
+    pub description_override: Option<String>,
+    #[serde(default)]
+    pub cover_url: Option<String>,
+    #[serde(default)]
+    pub cover_hash: Option<String>,
+    #[serde(default, rename = "cover_ext")]
+    pub cover_extension: Option<String>,
+    #[serde(default)]
+    pub content_rating_override: Option<String>,
+    #[serde(default)]
+    pub merge_scanlators: bool,
+    #[serde(default)]
+    pub merged_scanlators: Option<String>,
+    #[serde(default)]
+    pub v: i64,
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct RPref {
+    #[serde(default)]
+    pub file: String,
+    #[serde(default)]
+    pub key: String,
+    #[serde(default)]
+    pub value: Option<Value>,
+    #[serde(default)]
+    pub v: i64,
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct RSource {
+    #[serde(default)]
+    pub source: String,
+    #[serde(default)]
+    pub enabled: bool,
+    #[serde(default)]
+    pub sort_key: i32,
+    #[serde(default)]
+    pub pinned: bool,
+    #[serde(default)]
+    pub v: i64,
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct RSourcePreset {
+    #[serde(default)]
+    pub title: String,
+    #[serde(default)]
+    pub languages: String,
+    #[serde(default)]
+    pub sources: String,
+    #[serde(default)]
+    pub sort_key: i32,
+    #[serde(default)]
+    pub created_at: i64,
+    #[serde(default)]
+    pub deleted_at: i64,
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct RInstalledExtension {
+    #[serde(default, rename = "pkg")]
+    pub pkg_name: String,
+    #[serde(default)]
+    pub name: String,
+    #[serde(default)]
+    pub lang: String,
+    #[serde(default)]
+    pub repo_url: Option<String>,
+    #[serde(default)]
+    pub sandboxed: bool,
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct RHiddenImage {
+    #[serde(default, rename = "hh")]
+    pub hash_horizontal: i64,
+    #[serde(default, rename = "hv")]
+    pub hash_vertical: i64,
+    #[serde(default)]
+    pub mean: i32,
+    #[serde(default)]
+    pub aspect: f32,
+    #[serde(default)]
+    pub x_start: f32,
+    #[serde(default)]
+    pub x_end: f32,
+    #[serde(default)]
+    pub created_at: i64,
+    #[serde(default)]
+    pub manga_title: Option<String>,
+    #[serde(default)]
+    pub page_id: Option<i64>,
+    #[serde(default)]
+    pub y_start: Option<f32>,
+    #[serde(default)]
+    pub pad_top: Option<f32>,
+    #[serde(default)]
+    pub pad_bottom: Option<f32>,
+    #[serde(default)]
+    pub removes_rows: Option<bool>,
+}
+
+/// Lightweight source descriptor passed from `ExtensionRegistry` for cross-platform source mapping.
+#[derive(Clone, Debug, Default)]
+pub struct SourceCatalogEntry {
+    pub id: String,
+    pub name: String,
+    pub lang: String,
+    pub pkg: String,
+    pub base_url: String,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct SourceMapper {
+    prefer_rust: bool,
+    by_id: HashMap<String, SourceCatalogEntry>,
+    rust_by_norm: HashMap<String, Vec<SourceCatalogEntry>>,
+    rust_by_host: HashMap<String, Vec<SourceCatalogEntry>>,
+    rust_by_mihon_id: HashMap<String, Vec<SourceCatalogEntry>>,
+    mihon_id_by_rust_id: HashMap<String, String>,
+    jvm_by_norm: HashMap<String, Vec<SourceCatalogEntry>>,
+    jvm_by_host: HashMap<String, Vec<SourceCatalogEntry>>,
+}
+
+/// Pure-Rust RFC 1321 MD5 digest (used to compute Tachiyomi/Mihon's 64-bit `HttpSource.generateId`).
+fn md5_digest(input: &[u8]) -> [u8; 16] {
+    const S: [u32; 64] = [
+        7, 12, 17, 22, 7, 12, 17, 22, 7, 12, 17, 22, 7, 12, 17, 22,
+        5, 9, 14, 20, 5, 9, 14, 20, 5, 9, 14, 20, 5, 9, 14, 20,
+        4, 11, 16, 23, 4, 11, 16, 23, 4, 11, 16, 23, 4, 11, 16, 23,
+        6, 10, 15, 21, 6, 10, 15, 21, 6, 10, 15, 21, 6, 10, 15, 21,
+    ];
+    const K: [u32; 64] = [
+        0xd76aa478, 0xe8c7b756, 0x242070db, 0xc1bdceee, 0xf57c0faf, 0x4787c62a, 0xa8304613, 0xfd469501,
+        0x698098d8, 0x8b44f7af, 0xffff5bb1, 0x895cd7be, 0x6b901122, 0xfd987193, 0xa679438e, 0x49b40821,
+        0xf61e2562, 0xc040b340, 0x265e5a51, 0xe9b6c7aa, 0xd62f105d, 0x02441453, 0xd8a1e681, 0xe7d3fbc8,
+        0x21e1cde6, 0xc33707d6, 0xf4d50d87, 0x455a14ed, 0xa9e3e905, 0xfcefa3f8, 0x676f02d9, 0x8d2a4c8a,
+        0xfffa3942, 0x8771f681, 0x6d9d6122, 0xfde5380c, 0xa4beea44, 0x4bdecfa9, 0xf6bb4b60, 0xbebfbc70,
+        0x289b7ec6, 0xeaa127fa, 0xd4ef3085, 0x04881d05, 0xd9d4d039, 0xe6db99e5, 0x1fa27cf8, 0xc4ac5665,
+        0xf4292244, 0x432aff97, 0xab9423a7, 0xfc93a039, 0x655b59c3, 0x8f0ccc92, 0xffeff47d, 0x85845dd1,
+        0x6fa87e4f, 0xfe2ce6e0, 0xa3014314, 0x4e0811a1, 0xf7537e82, 0xbd3af235, 0x2ad7d2bb, 0xeb86d391,
+    ];
+    let mut msg = input.to_vec();
+    let bit_len = (msg.len() as u64).wrapping_mul(8);
+    msg.push(0x80);
+    while (msg.len() % 64) != 56 {
+        msg.push(0);
+    }
+    msg.extend_from_slice(&bit_len.to_le_bytes());
+
+    let (mut a0, mut b0, mut c0, mut d0) = (0x67452301u32, 0xefcdab89u32, 0x98badcfeu32, 0x10325476u32);
+    for chunk in msg.chunks_exact(64) {
+        let mut m = [0u32; 16];
+        for (i, w) in m.iter_mut().enumerate() {
+            *w = u32::from_le_bytes([
+                chunk[i * 4],
+                chunk[i * 4 + 1],
+                chunk[i * 4 + 2],
+                chunk[i * 4 + 3],
+            ]);
+        }
+        let (mut a, mut b, mut c, mut d) = (a0, b0, c0, d0);
+        for i in 0..64 {
+            let (f, g) = match i {
+                0..=15 => ((b & c) | ((!b) & d), i),
+                16..=31 => ((d & b) | ((!d) & c), (5 * i + 1) % 16),
+                32..=47 => (b ^ c ^ d, (3 * i + 5) % 16),
+                _ => (c ^ (b | (!d)), (7 * i) % 16),
+            };
+            let tmp = d;
+            d = c;
+            c = b;
+            b = b.wrapping_add(
+                a.wrapping_add(f)
+                    .wrapping_add(K[i])
+                    .wrapping_add(m[g])
+                    .rotate_left(S[i]),
+            );
+            a = tmp;
+        }
+        a0 = a0.wrapping_add(a);
+        b0 = b0.wrapping_add(b);
+        c0 = c0.wrapping_add(c);
+        d0 = d0.wrapping_add(d);
+    }
+    let mut out = [0u8; 16];
+    out[0..4].copy_from_slice(&a0.to_le_bytes());
+    out[4..8].copy_from_slice(&b0.to_le_bytes());
+    out[8..12].copy_from_slice(&c0.to_le_bytes());
+    out[12..16].copy_from_slice(&d0.to_le_bytes());
+    out
+}
+
+/// Exact Tachiyomi/Mihon `HttpSource.generateId(name, lang, versionId)`.
+pub fn mihon_source_id(name: &str, lang: &str, version_id: u32) -> String {
+    let key = format!("{}/{}/{}", name.trim().to_lowercase(), lang.trim().to_lowercase(), version_id);
+    let b = md5_digest(key.as_bytes());
+    let val = u64::from_be_bytes([b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7]]) & 0x7FFF_FFFF_FFFF_FFFF;
+    val.to_string()
+}
+
+fn default_mihon_version(norm_name: &str) -> u32 {
+    match norm_name {
+        "atsumaru" => 2,
+        _ => 1,
+    }
+}
+
+fn mihon_alias_names(norm_name: &str) -> &'static [&'static str] {
+    match norm_name {
+        "allmanga" | "allanime" => &["AllAnime", "AllManga"],
+        "mangaplus" | "mangaplusbyshueisha" => &["MANGA Plus by SHUEISHA"],
+        "weebcentral" => &["Weeb Central", "WeebCentral"],
+        "asurascans" => &["Asura Scans", "AsuraScans"],
+        "mangaball" => &["Manga Ball", "MangaBall"],
+        "atsumaru" => &["Atsumaru"],
+        _ => &[],
+    }
+}
+
+fn norm_source_key(raw: &str) -> String {
+    let mut s = raw.trim().to_ascii_lowercase();
+    for suffix in ["_v2", "_v3", "_v4", "_v5", "_en", "_ja", "_es", "_fr", "_de", "_id", "_pt", "_ru", "_zh"] {
+        if s.ends_with(suffix) {
+            s.truncate(s.len() - suffix.len());
+            break;
+        }
+    }
+    let clean: String = s.chars().filter(|c| c.is_ascii_alphanumeric()).collect();
+    match clean.as_str() {
+        "atsumoe" => "atsumaru".to_string(),
+        "mangaplusparser" => "mangaplusbyshueisha".to_string(),
+        "allanime" => "allmanga".to_string(),
+        _ => clean,
+    }
+}
+
+fn extract_host_norm(raw_url: &str) -> Option<String> {
+    let trimmed = raw_url.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let after_scheme = trimmed
+        .split_once("://")
+        .map(|(_, rest)| rest)
+        .unwrap_or(trimmed);
+    let host_port = after_scheme.split(['/', '?', '#']).next()?;
+    let host = host_port.split(':').next()?.trim().to_ascii_lowercase();
+    let host = host
+        .strip_prefix("www.")
+        .or_else(|| host.strip_prefix("m."))
+        .unwrap_or(&host)
+        .to_string();
+    if host.is_empty() || !host.contains('.') {
+        None
+    } else {
+        Some(host)
+    }
+}
+
+fn pick_preferred_entry(list: &[SourceCatalogEntry]) -> Option<&SourceCatalogEntry> {
+    list.iter()
+        .find(|e| e.lang == "en")
+        .or_else(|| list.iter().find(|e| e.lang == "all"))
+        .or_else(|| list.first())
+}
+
+impl SourceMapper {
+    pub fn new(entries: &[SourceCatalogEntry], prefer_rust: bool) -> Self {
+        let mut mapper = Self {
+            prefer_rust,
+            ..Self::default()
+        };
+        for e in entries {
+            mapper.by_id.insert(e.id.clone(), e.clone());
+            let is_rust = e.id.starts_with("rs:") || e.pkg.starts_with("kuroha.rust.");
+            let norm_name = norm_source_key(&e.name);
+            let norm_brand = e
+                .id
+                .strip_prefix("rs:")
+                .and_then(|rest| rest.split("::").next())
+                .map(norm_source_key)
+                .unwrap_or_default();
+            let host = extract_host_norm(&e.base_url);
+
+            if is_rust {
+                if !norm_name.is_empty() {
+                    mapper
+                        .rust_by_norm
+                        .entry(norm_name.clone())
+                        .or_default()
+                        .push(e.clone());
+                }
+                if !norm_brand.is_empty() {
+                    mapper
+                        .rust_by_norm
+                        .entry(norm_brand.clone())
+                        .or_default()
+                        .push(e.clone());
+                }
+                if let Some(h) = host {
+                    mapper.rust_by_host.entry(h).or_default().push(e.clone());
+                }
+
+                // Index Tachiyomi/Mihon 64-bit MD5 source IDs so MIHON_<id> from Android
+                // resolves directly to the matching Rust source in rust_only / hybrid mode.
+                let mut name_variants: Vec<String> = Vec::new();
+                if !e.name.trim().is_empty() {
+                    name_variants.push(e.name.trim().to_string());
+                    if let Some((head, _)) = e.name.split_once('(') {
+                        let h = head.trim();
+                        if !h.is_empty() && h != e.name.trim() {
+                            name_variants.push(h.to_string());
+                        }
+                    }
+                    let no_space = e.name.replace(' ', "");
+                    if !no_space.is_empty() && no_space != e.name {
+                        name_variants.push(no_space);
+                    }
+                }
+                for &alias in mihon_alias_names(&norm_name) {
+                    name_variants.push(alias.to_string());
+                }
+                for &alias in mihon_alias_names(&norm_brand) {
+                    name_variants.push(alias.to_string());
+                }
+
+                let mut langs: Vec<&str> = Vec::new();
+                let elang = e.lang.trim();
+                if !elang.is_empty() {
+                    langs.push(elang);
+                }
+                if elang != "en" {
+                    langs.push("en");
+                }
+                if elang != "all" {
+                    langs.push("all");
+                }
+
+                for nv in &name_variants {
+                    for &l in &langs {
+                        for ver in 1..=4 {
+                            let mid = mihon_source_id(nv, l, ver);
+                            let bucket = mapper.rust_by_mihon_id.entry(mid).or_default();
+                            if !bucket.iter().any(|x| x.id == e.id) {
+                                bucket.push(e.clone());
+                            }
+                        }
+                    }
+                }
+
+                // Default reverse mapping (Desktop Rust -> Android MIHON_<id>)
+                let canonical_name = mihon_alias_names(&norm_name)
+                    .first()
+                    .copied()
+                    .unwrap_or(e.name.trim());
+                if !canonical_name.is_empty() {
+                    let canonical_lang = if elang.is_empty() || elang == "multi" {
+                        "en"
+                    } else {
+                        elang
+                    };
+                    let ver = default_mihon_version(&norm_name);
+                    let mid = mihon_source_id(canonical_name, canonical_lang, ver);
+                    mapper.mihon_id_by_rust_id.insert(e.id.clone(), mid);
+                }
+            } else {
+                if !norm_name.is_empty() {
+                    mapper
+                        .jvm_by_norm
+                        .entry(norm_name)
+                        .or_default()
+                        .push(e.clone());
+                }
+                if let Some(h) = host {
+                    mapper.jvm_by_host.entry(h).or_default().push(e.clone());
+                }
+            }
+        }
+        mapper
+    }
+
+    pub fn contains_id(&self, id: &str) -> bool {
+        self.by_id.contains_key(id)
+    }
+
+    /// Learn observed Android `MIHON_<id>` mappings from remote replicas so outgoing
+    /// Desktop -> Android sync always prefers the exact `MIHON_<id>` installed on Android.
+    pub fn learn_from_replicas(&mut self, replicas: &[Replica]) {
+        for rep in replicas {
+            for m in &rep.manga {
+                if let Some(rest) = m.source.trim().strip_prefix("MIHON_") {
+                    let num = rest.split(':').next().unwrap_or("").trim();
+                    if !num.is_empty() && num.bytes().all(|b| b.is_ascii_digit()) {
+                        let (desk_id, _) = self.to_desktop_source(&m.source, &m.url, &m.public_url);
+                        if desk_id.starts_with("rs:") {
+                            self.mihon_id_by_rust_id.insert(desk_id, num.to_string());
+                        }
+                    }
+                }
+            }
+            for s in &rep.sources {
+                if let Some(rest) = s.source.trim().strip_prefix("MIHON_") {
+                    let num = rest.split(':').next().unwrap_or("").trim();
+                    if !num.is_empty() && num.bytes().all(|b| b.is_ascii_digit()) {
+                        if let Some(list) = self.rust_by_mihon_id.get(num) {
+                            if let Some(best) = pick_preferred_entry(list) {
+                                self.mihon_id_by_rust_id
+                                    .insert(best.id.clone(), num.to_string());
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /// Map a Desktop source ID (`"12345"`, `"rs:asura_scans::en"`, `"local"`) to an Android
+    /// `Replica` source ID (`"MIHON_12345"`, `"MIHON_6247824327199706550"`, `"LOCAL"`).
+    pub fn to_android_source(&self, desktop_source: &str) -> String {
+        let trimmed = desktop_source.trim();
+        if trimmed.eq_ignore_ascii_case("local") {
+            return "LOCAL".to_string();
+        }
+        if !trimmed.is_empty() && trimmed.bytes().all(|b| b.is_ascii_digit()) {
+            return format!("MIHON_{trimmed}");
+        }
+        if let Some(mid) = self.mihon_id_by_rust_id.get(trimmed) {
+            return format!("MIHON_{mid}");
+        }
+        if let Some(rest) = trimmed.strip_prefix("rs:") {
+            let brand = rest.split("::").next().unwrap_or(rest).trim();
+            let norm = norm_source_key(brand);
+            if let Some(list) = self.rust_by_norm.get(&norm) {
+                if let Some(best) = pick_preferred_entry(list) {
+                    if let Some(mid) = self.mihon_id_by_rust_id.get(&best.id) {
+                        return format!("MIHON_{mid}");
+                    }
+                }
+            }
+            if !norm.is_empty() {
+                return norm.to_ascii_uppercase();
+            }
+        }
+        trimmed.to_string()
+    }
+
+    /// Map an Android `Replica` source ID (`"MIHON_12345"`, `"ASURASCANS"`, `"rs:mangadex::en"`)
+    /// to Desktop's `(source_id, origin_label)`.
+    pub fn to_desktop_source(
+        &self,
+        android_source: &str,
+        manga_url: &str,
+        public_url: &str,
+    ) -> (String, String) {
+        let trimmed = android_source.trim();
+        if trimmed.is_empty() {
+            return (String::new(), String::new());
+        }
+        if trimmed.eq_ignore_ascii_case("LOCAL") {
+            return ("local".to_string(), "Local".to_string());
+        }
+
+        // Check MIHON_<num> or bare numeric ID
+        let mihon_num = trimmed
+            .strip_prefix("MIHON_")
+            .map(|rest| rest.split(':').next().unwrap_or("").trim())
+            .filter(|num| !num.is_empty() && num.bytes().all(|b| b.is_ascii_digit()))
+            .or_else(|| {
+                if trimmed.bytes().all(|b| b.is_ascii_digit()) {
+                    Some(trimmed)
+                } else {
+                    None
+                }
+            });
+
+        if let Some(num) = mihon_num {
+            // In JVM-preferred mode, use exact installed JVM source if present
+            if !self.prefer_rust {
+                if let Some(jvm) = self.by_id.get(num) {
+                    return (num.to_string(), jvm.name.clone());
+                }
+            }
+            // Match against Rust catalog by computed Mihon MD5 source ID
+            if let Some(list) = self.rust_by_mihon_id.get(num) {
+                if let Some(best) = pick_preferred_entry(list) {
+                    return (best.id.clone(), best.name.clone());
+                }
+            }
+            // Fallback: match by public_url / manga_url host
+            for url in [public_url, manga_url] {
+                if let Some(host) = extract_host_norm(url) {
+                    if let Some(list) = self.rust_by_host.get(&host) {
+                        if let Some(best) = pick_preferred_entry(list) {
+                            return (best.id.clone(), best.name.clone());
+                        }
+                    }
+                }
+            }
+            // Fallback to installed JVM source if present
+            if let Some(jvm) = self.by_id.get(num) {
+                return (num.to_string(), jvm.name.clone());
+            }
+            return (num.to_string(), format!("Mihon ({num})"));
+        }
+
+        if let Some(existing) = self.by_id.get(trimmed) {
+            return (existing.id.clone(), existing.name.clone());
+        }
+
+        let lookup_raw = trimmed
+            .strip_prefix("rs:")
+            .and_then(|r| r.split("::").next())
+            .unwrap_or(trimmed);
+        let norm = norm_source_key(lookup_raw);
+
+        if let Some(list) = self.rust_by_norm.get(&norm) {
+            if let Some(best) = pick_preferred_entry(list) {
+                return (best.id.clone(), best.name.clone());
+            }
+        }
+        for url in [public_url, manga_url] {
+            if let Some(host) = extract_host_norm(url) {
+                if let Some(list) = self.rust_by_host.get(&host) {
+                    if let Some(best) = pick_preferred_entry(list) {
+                        return (best.id.clone(), best.name.clone());
+                    }
+                }
+            }
+        }
+        if let Some(list) = self.jvm_by_norm.get(&norm) {
+            if let Some(best) = pick_preferred_entry(list) {
+                return (best.id.clone(), best.name.clone());
+            }
+        }
+        for url in [public_url, manga_url] {
+            if let Some(host) = extract_host_norm(url) {
+                if let Some(list) = self.jvm_by_host.get(&host) {
+                    if let Some(best) = pick_preferred_entry(list) {
+                        return (best.id.clone(), best.name.clone());
+                    }
+                }
+            }
+        }
+
+        (trimmed.to_string(), trimmed.to_string())
+    }
 }
 
 #[derive(Clone, Debug, Deserialize)]
@@ -739,32 +1415,189 @@ pub fn delete_remote_data(
     Ok(deleted)
 }
 
-fn stable_manga_id(source: &str, url: &str) -> i64 {
-    let mut hasher = blake3::Hasher::new();
-    hasher.update(source.as_bytes());
-    hasher.update(b"::");
-    hasher.update(url.as_bytes());
-    let h = hasher.finalize();
-    let b = h.as_bytes();
-    i64::from_le_bytes([b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7]])
+/// Exact Java/Kotlin `String.hashCode()` over UTF-16 code units.
+fn java_string_hashcode(s: &str) -> i32 {
+    let mut h: i32 = 0;
+    for unit in s.encode_utf16() {
+        h = h.wrapping_mul(31).wrapping_add(unit as i32);
+    }
+    h
 }
 
-fn stable_chapter_id(ch_url: &str) -> i64 {
-    let h = blake3::hash(ch_url.as_bytes());
-    let b = h.as_bytes();
-    i64::from_le_bytes([b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7]])
+/// Exact Android `MihonDataConverters.mihonMangaId(sourceName, url)`.
+fn mihon_manga_id(android_source: &str, url: &str) -> i64 {
+    let key = format!("{android_source}|manga|{url}");
+    (java_string_hashcode(&key) as i64) & i64::MAX
 }
 
-/// Build an Android-compatible Schema v3 `Replica` from Desktop's local library & categories.
+/// Exact Android `MihonDataConverters.mihonChapterId(sourceName, url)`.
+fn mihon_chapter_id(android_source: &str, ch_url: &str) -> i64 {
+    let key = format!("{android_source}|chapter|{ch_url}");
+    (java_string_hashcode(&key) as i64) & i64::MAX
+}
+
+/// Exact Android Kotatsu `MangaLinkResolver.getSeedManga` / `MangaParser.generateUid`.
+fn kotatsu_uid(android_source: &str, url: &str) -> i64 {
+    let mut h: i64 = 1_125_899_906_842_597;
+    for unit in android_source.encode_utf16() {
+        h = h.wrapping_mul(31).wrapping_add(unit as i64);
+    }
+    for unit in url.encode_utf16() {
+        h = h.wrapping_mul(31).wrapping_add(unit as i64);
+    }
+    h
+}
+
+pub(crate) fn stable_manga_id(android_source: &str, url: &str) -> i64 {
+    if android_source.starts_with("MIHON_") {
+        mihon_manga_id(android_source, url)
+    } else {
+        kotatsu_uid(android_source, url)
+    }
+}
+
+fn stable_chapter_id(android_source: &str, ch_url: &str) -> i64 {
+    if android_source.starts_with("MIHON_") {
+        mihon_chapter_id(android_source, ch_url)
+    } else {
+        kotatsu_uid(android_source, ch_url)
+    }
+}
+
+/// Normalize a Desktop manga/chapter URL to the relative path shape expected by Android Mihon
+/// extensions when uploading newly created Desktop entries.
+fn normalize_url_for_android(android_source: &str, raw_url: &str) -> String {
+    let trimmed = raw_url.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    let rel = if let Some((_, rest)) = trimmed.split_once("://") {
+        if let Some(slash) = rest.find('/') {
+            &rest[slash..]
+        } else {
+            trimmed
+        }
+    } else {
+        trimmed
+    };
+    // Asura Scans Mihon extension (6247824327199706550) expects `/series/<slug>` rather than `/comics/<slug>`
+    if android_source == "MIHON_6247824327199706550" {
+        if let Some(slug) = rel.strip_prefix("/comics/") {
+            let clean = slug.trim_end_matches('/');
+            return format!("/series/{clean}");
+        }
+    }
+    rel.to_string()
+}
+
+fn extract_rust_brand(desktop_source: &str) -> Option<&str> {
+    let rest = desktop_source.strip_prefix("rs:")?;
+    let brand = rest.split("::").next().unwrap_or(rest).trim();
+    if brand.is_empty() { None } else { Some(brand) }
+}
+
+/// Compute Android's total-manga read fraction (`0.0..=1.0`, or `-1.0` if chapters are unknown)
+/// matching Android `ReaderViewModel.computePercent`: `(oldest_based_ch_idx + page_frac) / total_chapters`.
+fn compute_total_manga_percent(
+    android_source: &str,
+    chapters: &[Value],
+    cur: &ReadCursor,
+) -> f32 {
+    let total = chapters.len();
+    if total == 0 {
+        return -1.0;
+    }
+    let cur_rel = normalize_url_for_android(android_source, &cur.ep_url);
+    let Some(pos) = chapters.iter().position(|ch| {
+        ch.get("url").and_then(|v| v.as_str()).is_some_and(|u| {
+            u == cur.ep_url || normalize_url_for_android(android_source, u) == cur_rel
+        })
+    }) else {
+        return -1.0;
+    };
+
+    let ch_num = |ch: &Value| -> Option<f64> {
+        ch.get("chapterNumber")
+            .or_else(|| ch.get("chapter_number"))
+            .and_then(|v| v.as_f64())
+            .filter(|n| n.is_finite() && *n >= 0.0)
+    };
+    let oldest_first = match (chapters.first().and_then(ch_num), chapters.last().and_then(ch_num)) {
+        (Some(first), Some(last)) if (first - last).abs() > f64::EPSILON => first < last,
+        _ => false, // Desktop stores chapters newest-first by default
+    };
+    let oldest_based_idx = if oldest_first { pos } else { (total - 1) - pos };
+    let page_frac = if cur.pages > 0 {
+        ((cur.page + 1).min(cur.pages) as f32 / cur.pages as f32).clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    ((oldest_based_idx as f32 + page_frac) / total as f32).clamp(0.0, 1.0)
+}
+
+fn sha256_hex(bytes: &[u8]) -> String {
+    let mut hasher = Sha256::new();
+    hasher.update(bytes);
+    let digest = hasher.finalize();
+    let mut out = String::with_capacity(digest.len() * 2);
+    for b in digest {
+        use std::fmt::Write as _;
+        let _ = write!(&mut out, "{b:02x}");
+    }
+    out
+}
+
+fn desktop_device_name() -> String {
+    sysinfo::System::host_name()
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| "Kuroha Desktop".to_string())
+}
+
+fn tracker_status_to_android(status: i64) -> Option<String> {
+    match status {
+        1 => Some("READING".into()),
+        2 => Some("COMPLETED".into()),
+        3 => Some("ON_HOLD".into()),
+        4 => Some("DROPPED".into()),
+        _ => None,
+    }
+}
+
+fn android_status_to_tracker(status: Option<&str>) -> i64 {
+    match status
+        .unwrap_or_default()
+        .trim()
+        .to_ascii_uppercase()
+        .as_str()
+    {
+        "COMPLETED" => 2,
+        "ON_HOLD" | "PAUSED" => 3,
+        "DROPPED" => 4,
+        _ => 1,
+    }
+}
+
+pub(crate) fn category_uid_for(c: &ShelfCategory) -> String {
+    if c.uid != 0 {
+        format!("cat_{}", c.uid)
+    } else {
+        format!("t:{}", c.name.trim())
+    }
+}
+
+/// Build an Android-compatible Schema v3 `Replica` from Desktop's local library, categories,
+/// trackers, bookmarks, enabled sources, and tombstones.
 pub fn build_local_replica(
     device_id: &str,
     flags: &GDriveContentFlags,
+    mapper: &SourceMapper,
     entries: &HashMap<String, LibraryEntry>,
     categories: &[ShelfCategory],
+    enabled_sources: &[String],
+    tombstones: &[RTombstone],
 ) -> Replica {
-    let now = epoch_ms();
     let mut content = Vec::new();
-    if flags.favourites {
+    if flags.favourites || flags.categories {
         content.push("favourites".into());
     }
     if flags.history {
@@ -773,16 +1606,18 @@ pub fn build_local_replica(
     if flags.bookmarks {
         content.push("bookmarks".into());
     }
+    if flags.tracking {
+        content.push("tracking".into());
+    }
+    if flags.sources {
+        content.push("settings".into());
+    }
 
     let mut r_cats = Vec::new();
     let mut cat_uid_by_order: HashMap<i64, String> = HashMap::new();
     if flags.categories || flags.favourites {
         for c in categories {
-            let uid = if c.uid != 0 {
-                format!("cat_{}", c.uid)
-            } else {
-                format!("cat_{}", c.order)
-            };
+            let uid = category_uid_for(c);
             cat_uid_by_order.insert(c.order, uid.clone());
             r_cats.push(RCategory {
                 uid,
@@ -792,9 +1627,9 @@ pub fn build_local_replica(
                 track: !c.skips_feed_updates(),
                 download_new_chapters: c.auto_downloads(),
                 is_visible_in_library: !c.is_hidden_in_library(),
-                created_at: now,
+                created_at: c.version.max(1),
                 deleted_at: 0,
-                v: c.version.max(now),
+                v: c.version.max(1),
             });
         }
         if r_cats.is_empty() {
@@ -806,9 +1641,9 @@ pub fn build_local_replica(
                 track: true,
                 download_new_chapters: false,
                 is_visible_in_library: true,
-                created_at: now,
+                created_at: 1,
                 deleted_at: 0,
-                v: now,
+                v: 0,
             });
         }
     }
@@ -816,18 +1651,45 @@ pub fn build_local_replica(
     let mut manga_list = Vec::new();
     let mut favs = Vec::new();
     let mut hist = Vec::new();
+    let mut bms = Vec::new();
+    let mut scrobblings = Vec::new();
     let mut seen_manga = HashSet::new();
 
     for entry in entries.values() {
-        let url = entry
+        let raw_url = entry
             .manga
             .get("url")
             .and_then(|v| v.as_str())
             .unwrap_or("")
             .to_string();
-        if url.is_empty() {
+        if raw_url.is_empty() || entry.source.eq_ignore_ascii_case("local") {
             continue;
         }
+        // Preserve original Android source/url/id verbatim if this entry came from Android,
+        // preventing duplicate rows and preserving exact Mihon/Kotatsu identity.
+        let preserved_source = entry
+            .manga
+            .get("_gd_source")
+            .and_then(|v| v.as_str())
+            .filter(|s| !s.is_empty())
+            .map(|s| s.to_string());
+        let android_source = preserved_source.unwrap_or_else(|| mapper.to_android_source(&entry.source));
+        let android_url = entry
+            .manga
+            .get("_gd_url")
+            .and_then(|v| v.as_str())
+            .filter(|s| !s.is_empty())
+            .map(|s| s.to_string())
+            .unwrap_or_else(|| normalize_url_for_android(&android_source, &raw_url));
+        let public_url = entry
+            .manga
+            .get("_gd_public_url")
+            .or_else(|| entry.manga.get("publicUrl"))
+            .or_else(|| entry.manga.get("public_url"))
+            .and_then(|v| v.as_str())
+            .filter(|s| !s.is_empty())
+            .map(|s| s.to_string())
+            .unwrap_or_else(|| raw_url.clone());
         let title = entry
             .manga
             .get("title")
@@ -836,7 +1698,8 @@ pub fn build_local_replica(
             .to_string();
         let cover = entry
             .manga
-            .get("thumbnail_url")
+            .get("thumbnailUrl")
+            .or_else(|| entry.manga.get("thumbnail_url"))
             .or_else(|| entry.manga.get("cover_url"))
             .and_then(|v| v.as_str())
             .unwrap_or("")
@@ -846,15 +1709,20 @@ pub fn build_local_replica(
             .get("author")
             .and_then(|v| v.as_str())
             .map(|s| s.to_string());
-        let mid = stable_manga_id(&entry.source, &url);
+        let mid = entry
+            .manga
+            .get("_gd_id")
+            .and_then(|v| v.as_i64())
+            .filter(|&id| id != 0)
+            .unwrap_or_else(|| stable_manga_id(&android_source, &android_url));
 
         if seen_manga.insert(mid) {
             manga_list.push(MangaBackup {
                 id: mid,
                 title,
                 alt_titles: None,
-                url: url.clone(),
-                public_url: url.clone(),
+                url: android_url.clone(),
+                public_url,
                 rating: -1.0,
                 is_nsfw: false,
                 content_rating: None,
@@ -862,19 +1730,20 @@ pub fn build_local_replica(
                 large_cover_url: None,
                 state: None,
                 authors: author,
-                source: entry.source.clone(),
+                source: android_source.clone(),
+                tags: Vec::new(),
             });
         }
 
         if flags.favourites && entry.pinned {
-            let v = entry.added_at.max(now);
+            let v = entry.added_at.max(1);
             if entry.shelves.is_empty() {
                 favs.push(RFavourite {
                     manga_id: mid,
                     category_uid: "cat_default".into(),
                     sort_key: 0,
                     is_pinned: false,
-                    created_at: entry.added_at,
+                    created_at: entry.added_at.max(1),
                     deleted_at: 0,
                     v,
                 });
@@ -889,7 +1758,7 @@ pub fn build_local_replica(
                         category_uid: cuid,
                         sort_key: 0,
                         is_pinned: false,
-                        created_at: entry.added_at,
+                        created_at: entry.added_at.max(1),
                         deleted_at: 0,
                         v,
                     });
@@ -899,37 +1768,153 @@ pub fn build_local_replica(
 
         if flags.history {
             if let Some(cur) = &entry.progress {
-                let pct = if cur.pages > 0 {
-                    (cur.page as f32 / cur.pages as f32).clamp(0.0, 1.0)
+                let gd_hist_at = entry
+                    .manga
+                    .get("_gd_hist_at")
+                    .and_then(|v| v.as_i64())
+                    .unwrap_or(0);
+                let unchanged_remote = gd_hist_at > 0 && cur.at == gd_hist_at;
+                let chapter_id = if unchanged_remote {
+                    entry
+                        .manga
+                        .get("_gd_ch_id")
+                        .and_then(|v| v.as_i64())
+                        .unwrap_or_else(|| {
+                            let ch_rel = normalize_url_for_android(&android_source, &cur.ep_url);
+                            stable_chapter_id(&android_source, &ch_rel)
+                        })
                 } else {
-                    0.0
+                    let ch_rel = normalize_url_for_android(&android_source, &cur.ep_url);
+                    stable_chapter_id(&android_source, &ch_rel)
+                };
+                let pct = if unchanged_remote {
+                    entry
+                        .manga
+                        .get("_gd_ch_pct")
+                        .and_then(|v| v.as_f64())
+                        .map(|f| f as f32)
+                        .unwrap_or(-1.0)
+                } else {
+                    compute_total_manga_percent(&android_source, &entry.chapters, cur)
+                };
+                let chapters_count = if unchanged_remote {
+                    entry
+                        .manga
+                        .get("_gd_ch_count")
+                        .and_then(|v| v.as_i64())
+                        .map(|n| n as i32)
+                        .unwrap_or(entry.chapters.len() as i32)
+                } else {
+                    entry.chapters.len() as i32
                 };
                 hist.push(RHistory {
                     manga_id: mid,
                     created_at: entry.added_at.max(cur.at),
                     updated_at: cur.at,
-                    chapter_id: stable_chapter_id(&cur.ep_url),
+                    chapter_id,
                     page: cur.page as i32,
-                    scroll: 0.0,
+                    scroll: cur.scroll.max(0.0),
                     percent: pct,
-                    chapters_count: entry.chapters.len() as i32,
+                    chapters_count,
                     deleted_at: 0,
                     v: cur.at.max(1),
                 });
             }
         }
+
+        if flags.bookmarks {
+            for ch_url in &entry.saved_marks {
+                let ch_rel = normalize_url_for_android(&android_source, ch_url);
+                let cid = stable_chapter_id(&android_source, &ch_rel);
+                bms.push(RBookmark {
+                    manga_id: mid,
+                    page_id: cid,
+                    chapter_id: cid,
+                    page: 0,
+                    scroll: 0,
+                    image_url: ch_url.clone(),
+                    created_at: entry.added_at.max(1),
+                    percent: 0.0,
+                    v: entry.added_at.max(1),
+                });
+            }
+            if entry.bookmarked && entry.saved_marks.is_empty() {
+                if let Some(cur) = &entry.progress {
+                    let ch_rel = normalize_url_for_android(&android_source, &cur.ep_url);
+                    let cid = stable_chapter_id(&android_source, &ch_rel);
+                    bms.push(RBookmark {
+                        manga_id: mid,
+                        page_id: cid,
+                        chapter_id: cid,
+                        page: cur.page as i32,
+                        scroll: cur.scroll.round().max(0.0) as i32,
+                        image_url: cur.ep_url.clone(),
+                        created_at: cur.at.max(1),
+                        percent: if cur.pages > 0 {
+                            (cur.page as f32 / cur.pages as f32).clamp(0.0, 1.0)
+                        } else {
+                            0.0
+                        },
+                        v: cur.at.max(1),
+                    });
+                }
+            }
+        }
+
+        if flags.tracking {
+            for link in &entry.track_links {
+                scrobblings.push(RScrobbling {
+                    scrobbler: link.tracker as i32,
+                    id: link.remote_id as i32,
+                    manga_id: mid,
+                    target_id: link.media_id,
+                    status: tracker_status_to_android(link.status),
+                    chapter: link.last_read.round().max(0.0) as i32,
+                    comment: None,
+                    rating: link.score,
+                    v: entry.added_at.max(1),
+                });
+            }
+        }
     }
+
+    let r_sources = if flags.sources {
+        enabled_sources
+            .iter()
+            .enumerate()
+            .map(|(idx, src)| RSource {
+                source: mapper.to_android_source(src),
+                enabled: true,
+                sort_key: idx as i32,
+                pinned: false,
+                v: 1,
+            })
+            .collect()
+    } else {
+        Vec::new()
+    };
 
     Replica {
         schema: REPLICA_SCHEMA,
         device_id: device_id.to_string(),
+        device_name: desktop_device_name(),
         content,
         manga: manga_list,
         categories: r_cats,
         favourites: favs,
         history: hist,
-        bookmarks: Vec::new(),
-        tombstones: Vec::new(),
+        bookmarks: bms,
+        scrobblings,
+        stats: Vec::new(),
+        feed: Vec::new(),
+        manga_prefs: Vec::new(),
+        prefs: Vec::new(),
+        sources: r_sources,
+        tombstones: tombstones.to_vec(),
+        source_presets: Vec::new(),
+        installed_extensions: Vec::new(),
+        sandboxed_extensions: None,
+        hidden_images: Vec::new(),
     }
 }
 
@@ -938,15 +1923,24 @@ pub struct RemoteMergePayload {
     pub outcome: GDriveSyncOutcome,
 }
 
+const MERGE_EPOCH: &str = "v2";
+
 /// Full bidirectional sync cycle against Google Drive `appDataFolder`.
+#[allow(clippy::too_many_arguments)]
 pub fn perform_sync(
     client_id: &str,
     client_secret: &str,
     device_id: &str,
     flags: &GDriveContentFlags,
     merged_md5s: &HashMap<String, String>,
+    last_upload_hash: &str,
     entries: &HashMap<String, LibraryEntry>,
     categories: &[ShelfCategory],
+    enabled_sources: &[String],
+    tombstones: &[RTombstone],
+    source_catalog: &[SourceCatalogEntry],
+    prefer_rust: bool,
+    force_full_merge: bool,
     data_dir: &std::path::Path,
 ) -> Result<RemoteMergePayload, String> {
     let token = refresh_access_token(client_id, client_secret, data_dir)?;
@@ -966,10 +1960,11 @@ pub fn perform_sync(
         if !is_remote_replica {
             continue;
         }
-        let unchanged = f
-            .md5
-            .as_ref()
-            .is_some_and(|m| merged_md5s.get(&f.id).map(|s| s.as_str()) == Some(m.as_str()));
+        let md5_key = format!("{MERGE_EPOCH}:{}", f.id);
+        let unchanged = !force_full_merge
+            && f.md5
+                .as_ref()
+                .is_some_and(|m| merged_md5s.get(&md5_key).map(|s| s.as_str()) == Some(m.as_str()));
         if unchanged {
             continue;
         }
@@ -977,30 +1972,47 @@ pub fn perform_sync(
             if let Some(rep) = decode_replica(f, &bytes) {
                 remote_replicas.push(rep);
                 if let Some(m) = &f.md5 {
-                    next_md5s.insert(f.id.clone(), m.clone());
+                    next_md5s.insert(md5_key, m.clone());
                 }
             }
         }
     }
 
-    let local_replica = build_local_replica(device_id, flags, entries, categories);
+    let mut mapper = SourceMapper::new(source_catalog, prefer_rust);
+    mapper.learn_from_replicas(&remote_replicas);
+
+    let local_replica = build_local_replica(
+        device_id,
+        flags,
+        &mapper,
+        entries,
+        categories,
+        enabled_sources,
+        tombstones,
+    );
     let uploaded_series = local_replica.manga.len();
     let json_bytes = serde_json::to_vec(&local_replica)
         .map_err(|e| format!("Failed to serialize replica: {e}"))?;
-    let mut encoder = GzEncoder::new(Vec::new(), Compression::default());
-    encoder
-        .write_all(&json_bytes)
-        .map_err(|e| format!("Gzip error: {e}"))?;
-    let gz_bytes = encoder.finish().map_err(|e| format!("Gzip finish: {e}"))?;
+    let payload_hash = sha256_hex(&json_bytes);
 
-    let uploaded = upload_replica(
-        &token,
-        own_file.map(|f| f.id.as_str()),
-        &own_name,
-        &gz_bytes,
-    )?;
-    if let Some(m) = &uploaded.md5 {
-        next_md5s.insert(uploaded.id.clone(), m.clone());
+    let mut final_upload_hash = last_upload_hash.to_string();
+    if own_file.is_none() || force_full_merge || payload_hash != last_upload_hash {
+        let mut encoder = GzEncoder::new(Vec::new(), Compression::default());
+        encoder
+            .write_all(&json_bytes)
+            .map_err(|e| format!("Gzip error: {e}"))?;
+        let gz_bytes = encoder.finish().map_err(|e| format!("Gzip finish: {e}"))?;
+
+        let uploaded = upload_replica(
+            &token,
+            own_file.map(|f| f.id.as_str()),
+            &own_name,
+            &gz_bytes,
+        )?;
+        if let Some(m) = &uploaded.md5 {
+            next_md5s.insert(uploaded.id.clone(), m.clone());
+        }
+        final_upload_hash = payload_hash;
     }
 
     let remote_count = remote_replicas.len();
@@ -1012,121 +2024,594 @@ pub fn perform_sync(
             uploaded_series,
             remote_replicas: remote_count,
             merged_md5s: next_md5s,
+            upload_hash: final_upload_hash,
             synced_at: epoch_ms(),
         },
     })
 }
 
-/// Apply downloaded Android/Desktop replicas into Desktop's library & categories.
+/// List all device replicas currently stored in Google Drive `appDataFolder`.
+pub fn list_connected_devices(
+    client_id: &str,
+    client_secret: &str,
+    own_device_id: &str,
+    data_dir: &std::path::Path,
+) -> Result<Vec<SyncedDevice>, String> {
+    let token = refresh_access_token(client_id, client_secret, data_dir)?;
+    let files = list_app_data(&token)?;
+    let mut devices = Vec::new();
+    for f in files {
+        if !(f.name.starts_with(REPLICA_PREFIX) && f.name.ends_with(REPLICA_SUFFIX)) {
+            continue;
+        }
+        let dev_id = f
+            .name
+            .strip_prefix(REPLICA_PREFIX)
+            .and_then(|s| s.strip_suffix(REPLICA_SUFFIX))
+            .unwrap_or("")
+            .to_string();
+        let decoded_name = download_file(&token, &f.id)
+            .ok()
+            .and_then(|b| decode_replica(&f, &b))
+            .map(|r| r.device_name)
+            .unwrap_or_default();
+        let display_name = if decoded_name.trim().is_empty() {
+            format!("Device {}", &dev_id.chars().take(6).collect::<String>())
+        } else {
+            decoded_name
+        };
+        devices.push(SyncedDevice {
+            file_id: f.id,
+            is_current_device: dev_id == own_device_id,
+            device_id: dev_id,
+            device_name: display_name,
+            modified_at: f.modified_time.unwrap_or_default(),
+        });
+    }
+    devices.sort_by(|a, b| {
+        b.is_current_device
+            .cmp(&a.is_current_device)
+            .then_with(|| b.modified_at.cmp(&a.modified_at))
+    });
+    Ok(devices)
+}
+
+/// Remove a specific remote device replica from Google Drive `appDataFolder`.
+pub fn remove_remote_device(
+    client_id: &str,
+    client_secret: &str,
+    file_id: &str,
+    data_dir: &std::path::Path,
+) -> Result<(), String> {
+    let token = refresh_access_token(client_id, client_secret, data_dir)?;
+    let url = format!("{DRIVE_FILES_URL}/{file_id}");
+    http_agent()
+        .delete(&url)
+        .header("Authorization", &format!("Bearer {token}"))
+        .call()
+        .map_err(|e| format!("Failed to remove remote device: {e}"))?;
+    Ok(())
+}
+
+struct EntryIndex {
+    by_gd_id: HashMap<i64, String>,
+    by_src_url: HashMap<(String, String), String>,
+    by_url: HashMap<String, String>,
+    by_src_title: HashMap<(String, String), String>,
+}
+
+impl EntryIndex {
+    fn from_entries(entries: &HashMap<String, LibraryEntry>) -> Self {
+        let mut idx = Self {
+            by_gd_id: HashMap::with_capacity(entries.len()),
+            by_src_url: HashMap::with_capacity(entries.len()),
+            by_url: HashMap::with_capacity(entries.len()),
+            by_src_title: HashMap::with_capacity(entries.len()),
+        };
+        for (k, e) in entries {
+            if let Some(id) = e.manga.get("_gd_id").and_then(|v| v.as_i64()).filter(|&id| id != 0) {
+                idx.by_gd_id.entry(id).or_insert_with(|| k.clone());
+            }
+            if let Some(u) = e.manga.get("url").and_then(|v| v.as_str()) {
+                let u_norm = u.trim_end_matches('/').to_ascii_lowercase();
+                if !u_norm.is_empty() {
+                    idx.by_src_url
+                        .entry((e.source.clone(), u_norm.clone()))
+                        .or_insert_with(|| k.clone());
+                    idx.by_url.entry(u_norm).or_insert_with(|| k.clone());
+                }
+            }
+            if let Some(t) = e.manga.get("title").and_then(|v| v.as_str()) {
+                let t_norm = t.trim().to_ascii_lowercase();
+                if !t_norm.is_empty() {
+                    idx.by_src_title
+                        .entry((e.source.clone(), t_norm))
+                        .or_insert_with(|| k.clone());
+                }
+            }
+        }
+        idx
+    }
+
+    fn resolve(&self, mb: &MangaBackup, desktop_source: &str, entries: &HashMap<String, LibraryEntry>) -> Option<String> {
+        if mb.id != 0 {
+            if let Some(k) = self.by_gd_id.get(&mb.id) {
+                return Some(k.clone());
+            }
+        }
+        let url_norm = mb.url.trim_end_matches('/').to_ascii_lowercase();
+        if !url_norm.is_empty() {
+            if let Some(k) = self.by_src_url.get(&(desktop_source.to_string(), url_norm.clone())) {
+                return Some(k.clone());
+            }
+            if let Some(k) = self.by_url.get(&url_norm) {
+                let conflict = entries
+                    .get(k)
+                    .and_then(|e| e.manga.get("_gd_id"))
+                    .and_then(|v| v.as_i64())
+                    .is_some_and(|existing_id| existing_id != 0 && mb.id != 0 && existing_id != mb.id);
+                if !conflict {
+                    return Some(k.clone());
+                }
+            }
+        }
+        let title_norm = mb.title.trim().to_ascii_lowercase();
+        if !title_norm.is_empty() {
+            if let Some(k) = self.by_src_title.get(&(desktop_source.to_string(), title_norm)) {
+                let conflict = entries
+                    .get(k)
+                    .and_then(|e| e.manga.get("_gd_id"))
+                    .and_then(|v| v.as_i64())
+                    .is_some_and(|existing_id| existing_id != 0 && mb.id != 0 && existing_id != mb.id);
+                if !conflict {
+                    return Some(k.clone());
+                }
+            }
+        }
+        None
+    }
+
+    fn record(&mut self, mb: &MangaBackup, desktop_source: &str, key: &str) {
+        if mb.id != 0 {
+            self.by_gd_id.insert(mb.id, key.to_string());
+        }
+        let url_norm = mb.url.trim_end_matches('/').to_ascii_lowercase();
+        if !url_norm.is_empty() {
+            self.by_src_url
+                .insert((desktop_source.to_string(), url_norm.clone()), key.to_string());
+            self.by_url.entry(url_norm).or_insert_with(|| key.to_string());
+        }
+        let title_norm = mb.title.trim().to_ascii_lowercase();
+        if !title_norm.is_empty() {
+            self.by_src_title
+                .insert((desktop_source.to_string(), title_norm), key.to_string());
+        }
+    }
+}
+
+fn find_or_insert_entry<'a>(
+    mb: &MangaBackup,
+    mapper: &SourceMapper,
+    entries: &'a mut HashMap<String, LibraryEntry>,
+    index: &mut EntryIndex,
+    pinned_default: bool,
+    added_at: i64,
+    merged_series: &mut usize,
+) -> &'a mut LibraryEntry {
+    let (desktop_source, origin_label) =
+        mapper.to_desktop_source(&mb.source, &mb.url, &mb.public_url);
+
+    let target_key = index
+        .resolve(mb, &desktop_source, entries)
+        .unwrap_or_else(|| format!("{desktop_source}::{}", mb.url));
+
+    let entry = entries.entry(target_key.clone()).or_insert_with(|| {
+        *merged_series += 1;
+        index.record(mb, &desktop_source, &target_key);
+        LibraryEntry {
+            source: desktop_source.clone(),
+            origin_label: origin_label.clone(),
+            manga: json!({
+                "url": mb.url,
+                "title": mb.title,
+                "thumbnailUrl": mb.cover_url,
+                "thumbnail_url": mb.cover_url,
+                "author": mb.authors,
+                "_gd_id": mb.id,
+                "_gd_source": mb.source,
+                "_gd_url": mb.url,
+                "_gd_public_url": mb.public_url,
+            }),
+            pinned: pinned_default,
+            added_at: if added_at > 0 { added_at } else { epoch_ms() },
+            chapters: std::sync::Arc::new(Vec::new()),
+            progress: None,
+            muted_groups: Vec::new(),
+            groups_locked: false,
+            sync: None,
+            sync1: None,
+            marks: Default::default(),
+            saved_marks: Default::default(),
+            shelves: Vec::new(),
+            track_links: Vec::new(),
+            per_chapter_marks: true,
+            cleared_ts: 0,
+            bookmarked: false,
+            read_later: false,
+        }
+    });
+    index.record(mb, &entry.source, &target_key);
+    // Upgrade unmapped/stale source IDs when the catalog now resolves them.
+    if !desktop_source.is_empty()
+        && entry.source != desktop_source
+        && !mapper.contains_id(&entry.source)
+        && mapper.contains_id(&desktop_source)
+    {
+        entry.source = desktop_source;
+        if !origin_label.is_empty() {
+            entry.origin_label = origin_label;
+        }
+    }
+    // Always preserve/refresh Android's canonical identity on matched entries so
+    // uploading back to Google Drive updates the same Android record instead of duplicating it.
+    if let Some(obj) = entry.manga.as_object_mut() {
+        obj.insert("_gd_id".into(), json!(mb.id));
+        obj.insert("_gd_source".into(), json!(mb.source));
+        obj.insert("_gd_url".into(), json!(mb.url));
+        if !mb.public_url.is_empty() {
+            obj.insert("_gd_public_url".into(), json!(mb.public_url));
+        }
+        if !mb.cover_url.is_empty()
+            && obj
+                .get("thumbnailUrl")
+                .and_then(|v| v.as_str())
+                .is_none_or(str::is_empty)
+        {
+            obj.insert("thumbnailUrl".into(), json!(mb.cover_url));
+            obj.insert("thumbnail_url".into(), json!(mb.cover_url));
+        }
+    }
+    entry
+}
+
+/// Resolve a synced placeholder progress URL (`...#ch-<id>`) against freshly loaded chapters
+/// using `_gd_ch_id` (falling back to `_gd_ch_pct`).
+pub fn resolve_synced_chapter_progress(entry: &mut LibraryEntry) {
+    if entry.chapters.is_empty() {
+        return;
+    }
+    let Some(cur) = entry.progress.as_mut() else {
+        return;
+    };
+    let already_exact = entry
+        .chapters
+        .iter()
+        .any(|ch| ch.get("url").and_then(|v| v.as_str()) == Some(cur.ep_url.as_str()));
+    if already_exact {
+        return;
+    }
+    let gd_source = entry
+        .manga
+        .get("_gd_source")
+        .and_then(|v| v.as_str())
+        .unwrap_or(&entry.source);
+    let gd_ch_id = entry.manga.get("_gd_ch_id").and_then(|v| v.as_i64());
+
+    let matched = gd_ch_id.and_then(|target_id| {
+        entry.chapters.iter().find_map(|ch| {
+            let u = ch.get("url").and_then(|v| v.as_str())?;
+            let ch_rel = normalize_url_for_android(gd_source, u);
+            if stable_chapter_id(gd_source, u) == target_id
+                || stable_chapter_id(gd_source, &ch_rel) == target_id
+            {
+                let t = ch
+                    .get("name")
+                    .or_else(|| ch.get("title"))
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("Chapter")
+                    .to_string();
+                Some((u.to_string(), t))
+            } else {
+                None
+            }
+        })
+    });
+
+    let resolved = matched.or_else(|| {
+        let pct = entry
+            .manga
+            .get("_gd_ch_pct")
+            .and_then(|v| v.as_f64())
+            .map(|f| f as f32)?;
+        if pct < 0.0 || !pct.is_finite() {
+            return None;
+        }
+        let total = entry.chapters.len();
+        // Desktop stores chapters newest-first (index 0 = newest, index total-1 = oldest/ch 1).
+        let oldest_first_ix = ((pct.clamp(0.0, 1.0) * total as f32).floor() as usize).min(total - 1);
+        let newest_first_ix = (total - 1).saturating_sub(oldest_first_ix);
+        let ch = entry.chapters.get(newest_first_ix)?;
+        let u = ch.get("url").and_then(|v| v.as_str())?.to_string();
+        let t = ch
+            .get("name")
+            .or_else(|| ch.get("title"))
+            .and_then(|v| v.as_str())
+            .unwrap_or("Chapter")
+            .to_string();
+        Some((u, t))
+    });
+
+    if let Some((ep_url, ep_title)) = resolved {
+        cur.ep_url = ep_url;
+        if !ep_title.is_empty() {
+            cur.ep_title = ep_title;
+        }
+    }
+}
+
+/// Apply downloaded Android/Desktop replicas into Desktop's library, categories, bookmarks,
+/// trackers, and sources using Android-aligned cross-replica versioned merge (highest `v` wins
+/// per entity across all replicas before applying).
 /// Returns `(merged_series_count, merged_categories_count)`.
 pub fn apply_replicas_to_library(
     replicas: &[Replica],
     flags: &GDriveContentFlags,
+    mapper: &SourceMapper,
     entries: &mut HashMap<String, LibraryEntry>,
     categories: &mut Vec<ShelfCategory>,
+    enabled_rust_sources: &mut Vec<String>,
+    local_tombstones: &mut Vec<RTombstone>,
 ) -> (usize, usize) {
     let mut merged_cats = 0usize;
     let mut merged_series = 0usize;
 
-    // 1. Merge categories by title (case-insensitive)
+    // 0. Build cross-replica manga lookup table so every replica can resolve MangaBackup metadata.
+    let mut manga_by_id: HashMap<i64, &MangaBackup> = HashMap::new();
+    for rep in replicas {
+        for m in &rep.manga {
+            manga_by_id
+                .entry(m.id)
+                .and_modify(|existing| {
+                    if existing.cover_url.is_empty() && !m.cover_url.is_empty() {
+                        *existing = m;
+                    }
+                })
+                .or_insert(m);
+        }
+    }
+
+    // Index local tombstones by table for LWW comparison against remote records.
+    let mut local_cat_del: HashMap<String, i64> = HashMap::new();
+    let mut local_fav_del: HashMap<(i64, String), i64> = HashMap::new();
+    let mut local_hist_del: HashMap<i64, i64> = HashMap::new();
+    for t in local_tombstones.iter() {
+        match t.table.as_str() {
+            "favourite_categories" => {
+                local_cat_del
+                    .entry(t.key.clone())
+                    .and_modify(|v| *v = (*v).max(t.v))
+                    .or_insert(t.v);
+            }
+            "favourites" => {
+                if let Some((mid_s, cuid)) = t.key.split_once(':') {
+                    if let Ok(mid) = mid_s.parse::<i64>() {
+                        local_fav_del
+                            .entry((mid, cuid.to_string()))
+                            .and_modify(|v| *v = (*v).max(t.v))
+                            .or_insert(t.v);
+                    }
+                }
+            }
+            "history" => {
+                if let Ok(mid) = t.key.parse::<i64>() {
+                    local_hist_del
+                        .entry(mid)
+                        .and_modify(|v| *v = (*v).max(t.v))
+                        .or_insert(t.v);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    // 1. Cross-replica versioned Categories merge
     let mut cat_id_by_remote_uid: HashMap<String, i64> = HashMap::new();
     if flags.categories || flags.favourites {
+        enum CatWin<'a> {
+            Live(&'a RCategory),
+            Deleted,
+        }
+        let mut cat_winners: HashMap<String, (i64, CatWin<'_>)> = HashMap::new();
         for rep in replicas {
             for rc in &rep.categories {
-                if rc.deleted_at > 0 || rc.title.trim().is_empty() {
-                    continue;
-                }
-                if let Some(existing) = categories
-                    .iter()
-                    .find(|c| c.name.eq_ignore_ascii_case(&rc.title))
-                {
-                    cat_id_by_remote_uid.insert(rc.uid.clone(), existing.order);
+                let (v, state) = if rc.deleted_at > 0 {
+                    (rc.v.max(rc.deleted_at), CatWin::Deleted)
                 } else {
-                    let next_order = categories.iter().map(|c| c.order).max().unwrap_or(0) + 1;
-                    categories.push(ShelfCategory {
-                        name: rc.title.clone(),
-                        order: next_order,
-                        flags: 0,
-                        uid: next_order,
-                        version: rc.v,
-                    });
-                    cat_id_by_remote_uid.insert(rc.uid.clone(), next_order);
-                    merged_cats += 1;
+                    (rc.v, CatWin::Live(rc))
+                };
+                match cat_winners.get(&rc.uid) {
+                    Some((prev_v, prev_state))
+                        if *prev_v > v
+                            || (*prev_v == v && matches!(prev_state, CatWin::Live(_))) => {}
+                    _ => {
+                        cat_winners.insert(rc.uid.clone(), (v, state));
+                    }
                 }
+            }
+            for t in &rep.tombstones {
+                if t.table == "favourite_categories" {
+                    match cat_winners.get(&t.key) {
+                        Some((prev_v, _)) if *prev_v >= t.v => {}
+                        _ => {
+                            cat_winners.insert(t.key.clone(), (t.v, CatWin::Deleted));
+                        }
+                    }
+                }
+            }
+        }
+
+        let mut deleted_cat_uids: HashMap<String, i64> = HashMap::new();
+        for (uid, (win_v, state)) in cat_winners {
+            match state {
+                CatWin::Deleted => {
+                    deleted_cat_uids.insert(uid, win_v);
+                }
+                CatWin::Live(rc) => {
+                    if local_cat_del.get(&uid).is_some_and(|&lv| lv > win_v) {
+                        continue;
+                    }
+                    if rc.title.trim().is_empty() || uid == "cat_default" {
+                        continue;
+                    }
+                    let mut cat_flags = 0i64;
+                    if !rc.is_visible_in_library {
+                        cat_flags |= SHELF_FLAG_HIDDEN;
+                    }
+                    if !rc.track {
+                        cat_flags |= SHELF_FLAG_SKIP_UPDATES;
+                    }
+                    if rc.download_new_chapters {
+                        cat_flags |= SHELF_FLAG_AUTO_DOWNLOAD;
+                    }
+
+                    if let Some(existing) = categories.iter_mut().find(|c| {
+                        category_uid_for(c) == rc.uid || c.name.eq_ignore_ascii_case(&rc.title)
+                    }) {
+                        if rc.v > existing.version {
+                            existing.name = rc.title.clone();
+                            existing.flags = cat_flags;
+                            existing.version = rc.v;
+                        }
+                        cat_id_by_remote_uid.insert(rc.uid.clone(), existing.order);
+                    } else {
+                        let next_order = categories.iter().map(|c| c.order).max().unwrap_or(0) + 1;
+                        categories.push(ShelfCategory {
+                            name: rc.title.clone(),
+                            order: next_order,
+                            flags: cat_flags,
+                            uid: next_order,
+                            version: rc.v,
+                        });
+                        cat_id_by_remote_uid.insert(rc.uid.clone(), next_order);
+                        merged_cats += 1;
+                    }
+                }
+            }
+        }
+
+        if !deleted_cat_uids.is_empty() {
+            let mut removed_orders = HashSet::new();
+            categories.retain(|c| {
+                let uid = category_uid_for(c);
+                if let Some(&del_v) = deleted_cat_uids.get(&uid) {
+                    if del_v > c.version {
+                        removed_orders.insert(c.order);
+                        return false;
+                    }
+                }
+                true
+            });
+            if !removed_orders.is_empty() {
+                for e in entries.values_mut() {
+                    e.shelves.retain(|o| !removed_orders.contains(o));
+                }
+                merged_cats += removed_orders.len();
             }
         }
     }
 
-    // Build lookup index of existing Desktop entries by (url, normalized title)
-    let mut key_by_url: HashMap<String, String> = HashMap::new();
-    let mut key_by_title: HashMap<String, String> = HashMap::new();
-    for (k, e) in entries.iter() {
-        if let Some(u) = e.manga.get("url").and_then(|v| v.as_str()) {
-            key_by_url.insert(u.trim_end_matches('/').to_ascii_lowercase(), k.clone());
-        }
-        if let Some(t) = e.manga.get("title").and_then(|v| v.as_str()) {
-            key_by_title.insert(t.trim().to_ascii_lowercase(), k.clone());
-        }
-    }
+    let mut index = EntryIndex::from_entries(entries);
 
-    for rep in replicas {
-        let manga_by_id: HashMap<i64, &MangaBackup> =
-            rep.manga.iter().map(|m| (m.id, m)).collect();
-
-        // 2. Merge favourites
-        if flags.favourites {
+    // 2. Cross-replica versioned Favourites merge (keyed by (manga_id, category_uid))
+    if flags.favourites {
+        enum FavWin<'a> {
+            Live(&'a RFavourite),
+            Deleted,
+        }
+        let mut fav_winners: HashMap<(i64, String), (i64, FavWin<'_>)> = HashMap::new();
+        for rep in replicas {
             for fav in &rep.favourites {
-                if fav.deleted_at > 0 {
-                    continue;
-                }
-                let Some(mb) = manga_by_id.get(&fav.manga_id) else {
-                    continue;
+                let key = (fav.manga_id, fav.category_uid.clone());
+                let (v, state) = if fav.deleted_at > 0 {
+                    (fav.v.max(fav.deleted_at), FavWin::Deleted)
+                } else {
+                    (fav.v.max(fav.created_at), FavWin::Live(fav))
                 };
-                let url_norm = mb.url.trim_end_matches('/').to_ascii_lowercase();
-                let title_norm = mb.title.trim().to_ascii_lowercase();
-                let target_key = key_by_url
-                    .get(&url_norm)
-                    .or_else(|| key_by_title.get(&title_norm))
-                    .cloned()
-                    .unwrap_or_else(|| format!("{}::{}", mb.source, mb.url));
-
-                let shelf_id = cat_id_by_remote_uid.get(&fav.category_uid).copied();
-                let entry = entries.entry(target_key.clone()).or_insert_with(|| {
-                    merged_series += 1;
-                    key_by_url.insert(url_norm.clone(), target_key.clone());
-                    key_by_title.insert(title_norm.clone(), target_key.clone());
-                    LibraryEntry {
-                        source: mb.source.clone(),
-                        origin_label: mb.source.clone(),
-                        manga: json!({
-                            "url": mb.url,
-                            "title": mb.title,
-                            "thumbnail_url": mb.cover_url,
-                            "author": mb.authors,
-                        }),
-                        pinned: true,
-                        added_at: fav.created_at.max(epoch_ms()),
-                        chapters: std::sync::Arc::new(Vec::new()),
-                        progress: None,
-                        muted_groups: Vec::new(),
-                        groups_locked: false,
-                        sync: None,
-                        sync1: None,
-                        marks: Default::default(),
-                        saved_marks: Default::default(),
-                        shelves: Vec::new(),
-                        track_links: Vec::new(),
-                        per_chapter_marks: false,
-                        cleared_ts: 0,
-                        bookmarked: false,
-                        read_later: false,
+                match fav_winners.get(&key) {
+                    Some((prev_v, prev_state))
+                        if *prev_v > v
+                            || (*prev_v == v && matches!(prev_state, FavWin::Live(_))) => {}
+                    _ => {
+                        fav_winners.insert(key, (v, state));
                     }
-                });
-                if !entry.pinned {
-                    entry.pinned = true;
-                    merged_series += 1;
                 }
-                if let Some(sid) = shelf_id {
+            }
+            for t in &rep.tombstones {
+                if t.table == "favourites" {
+                    if let Some((mid_s, cuid)) = t.key.split_once(':') {
+                        if let Ok(mid) = mid_s.parse::<i64>() {
+                            let key = (mid, cuid.to_string());
+                            match fav_winners.get(&key) {
+                                Some((prev_v, _)) if *prev_v >= t.v => {}
+                                _ => {
+                                    fav_winners.insert(key, (t.v, FavWin::Deleted));
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // Group winning states by manga_id so we apply live memberships BEFORE deletions
+        // and never unpin a manga that still has an active favourite in another category.
+        let mut live_by_manga: HashMap<i64, Vec<&RFavourite>> = HashMap::new();
+        let mut del_by_manga: HashMap<i64, Vec<(String, i64)>> = HashMap::new();
+        for ((mid, cuid), (win_v, state)) in fav_winners {
+            match state {
+                FavWin::Live(fav) => {
+                    if local_fav_del.get(&(mid, cuid)).is_some_and(|&lv| lv > win_v) {
+                        continue;
+                    }
+                    live_by_manga.entry(mid).or_default().push(fav);
+                }
+                FavWin::Deleted => {
+                    del_by_manga.entry(mid).or_default().push((cuid, win_v));
+                }
+            }
+        }
+
+        for (&mid, favs) in &live_by_manga {
+            let Some(mb) = manga_by_id.get(&mid) else {
+                continue;
+            };
+            if mb.source.eq_ignore_ascii_case("LOCAL") {
+                continue;
+            }
+            let min_created = favs
+                .iter()
+                .map(|f| f.created_at)
+                .filter(|&c| c > 0)
+                .min()
+                .unwrap_or(0);
+            let entry = find_or_insert_entry(
+                mb,
+                mapper,
+                entries,
+                &mut index,
+                true,
+                min_created,
+                &mut merged_series,
+            );
+            if !entry.pinned {
+                entry.pinned = true;
+                merged_series += 1;
+            }
+            if min_created > 0 && (entry.added_at == 0 || min_created < entry.added_at) {
+                entry.added_at = min_created;
+            }
+            for fav in favs {
+                if let Some(&sid) = cat_id_by_remote_uid.get(&fav.category_uid) {
                     if !entry.shelves.contains(&sid) {
                         entry.shelves.push(sid);
                     }
@@ -1134,56 +2619,810 @@ pub fn apply_replicas_to_library(
             }
         }
 
-        // 3. Merge reading history (newest updated_at wins)
-        if flags.history {
-            for rh in &rep.history {
-                if rh.deleted_at > 0 {
-                    continue;
+        for (mid, dels) in del_by_manga {
+            let has_live_remote_fav = live_by_manga.contains_key(&mid);
+            let Some(mb) = manga_by_id.get(&mid) else {
+                continue;
+            };
+            let (desktop_source, _) = mapper.to_desktop_source(&mb.source, &mb.url, &mb.public_url);
+            let Some(target_key) = index.resolve(mb, &desktop_source, entries) else {
+                continue;
+            };
+            if let Some(entry) = entries.get_mut(&target_key) {
+                let mut any_newer_del = false;
+                for (cuid, del_v) in dels {
+                    if del_v > entry.added_at {
+                        any_newer_del = true;
+                        if let Some(&sid) = cat_id_by_remote_uid.get(&cuid) {
+                            entry.shelves.retain(|&o| o != sid);
+                        }
+                    }
                 }
-                let Some(mb) = manga_by_id.get(&rh.manga_id) else {
-                    continue;
+                // Only unpin if a newer deletion occurred AND the manga has NO live favourite
+                // remaining across any category (prevents cat_default tombstones from unpinning
+                // manga that Android moved into a named category).
+                if any_newer_del && !has_live_remote_fav && entry.shelves.is_empty() && entry.pinned {
+                    entry.pinned = false;
+                    merged_series += 1;
+                }
+            }
+        }
+    }
+
+    // 3. Cross-replica versioned History merge (keyed by manga_id)
+    if flags.history {
+        enum HistWin<'a> {
+            Live(&'a RHistory),
+            Deleted,
+        }
+        let mut hist_winners: HashMap<i64, (i64, HistWin<'_>)> = HashMap::new();
+        for rep in replicas {
+            for rh in &rep.history {
+                let (v, state) = if rh.deleted_at > 0 {
+                    (rh.v.max(rh.deleted_at), HistWin::Deleted)
+                } else {
+                    (rh.v.max(rh.updated_at), HistWin::Live(rh))
                 };
-                let url_norm = mb.url.trim_end_matches('/').to_ascii_lowercase();
-                let title_norm = mb.title.trim().to_ascii_lowercase();
-                let Some(target_key) = key_by_url
-                    .get(&url_norm)
-                    .or_else(|| key_by_title.get(&title_norm))
-                    .cloned()
-                else {
-                    continue;
-                };
-                if let Some(entry) = entries.get_mut(&target_key) {
+                match hist_winners.get(&rh.manga_id) {
+                    Some((prev_v, prev_state))
+                        if *prev_v > v
+                            || (*prev_v == v && matches!(prev_state, HistWin::Live(_))) => {}
+                    _ => {
+                        hist_winners.insert(rh.manga_id, (v, state));
+                    }
+                }
+            }
+            for t in &rep.tombstones {
+                if t.table == "history" {
+                    if let Ok(mid) = t.key.parse::<i64>() {
+                        match hist_winners.get(&mid) {
+                            Some((prev_v, _)) if *prev_v >= t.v => {}
+                            _ => {
+                                hist_winners.insert(mid, (t.v, HistWin::Deleted));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        for (mid, (win_v, state)) in hist_winners {
+            let Some(mb) = manga_by_id.get(&mid) else {
+                continue;
+            };
+            if mb.source.eq_ignore_ascii_case("LOCAL") {
+                continue;
+            }
+            match state {
+                HistWin::Live(rh) => {
+                    if local_hist_del.get(&mid).is_some_and(|&lv| lv > win_v) {
+                        continue;
+                    }
+                    let entry = find_or_insert_entry(
+                        mb,
+                        mapper,
+                        entries,
+                        &mut index,
+                        false,
+                        rh.created_at,
+                        &mut merged_series,
+                    );
                     let local_at = entry.progress.as_ref().map_or(0, |p| p.at);
                     if rh.updated_at > local_at {
-                        let ep_url = entry
-                            .progress
-                            .as_ref()
-                            .map(|p| p.ep_url.clone())
-                            .unwrap_or_else(|| format!("{}#ch-{}", mb.url, rh.chapter_id));
-                        let ep_title = entry
-                            .progress
-                            .as_ref()
-                            .map(|p| p.ep_title.clone())
-                            .unwrap_or_else(|| {
-                                if rh.chapters_count > 0 {
-                                    format!("Chapter ({}%)", (rh.percent * 100.0).round() as i32)
-                                } else {
-                                    "Synced chapter".into()
-                                }
-                            });
+                        let matched_ch = entry.chapters.iter().find_map(|ch| {
+                            let u = ch.get("url").and_then(|v| v.as_str())?;
+                            let ch_rel = normalize_url_for_android(&mb.source, u);
+                            if stable_chapter_id(&mb.source, u) == rh.chapter_id
+                                || stable_chapter_id(&mb.source, &ch_rel) == rh.chapter_id
+                            {
+                                let t = ch
+                                    .get("name")
+                                    .or_else(|| ch.get("title"))
+                                    .and_then(|v| v.as_str())
+                                    .unwrap_or("")
+                                    .to_string();
+                                Some((u.to_string(), t))
+                            } else {
+                                None
+                            }
+                        });
+                        let (ep_url, ep_title) = match matched_ch {
+                            Some((u, t)) => (u, if t.is_empty() { "Synced chapter".into() } else { t }),
+                            None => (
+                                entry
+                                    .progress
+                                    .as_ref()
+                                    .map(|p| p.ep_url.clone())
+                                    .unwrap_or_else(|| format!("{}#ch-{}", mb.url, rh.chapter_id)),
+                                entry
+                                    .progress
+                                    .as_ref()
+                                    .map(|p| p.ep_title.clone())
+                                    .unwrap_or_else(|| {
+                                        if rh.chapters_count > 0 && rh.percent >= 0.0 {
+                                            format!("Chapter ({}%)", (rh.percent * 100.0).round() as i32)
+                                        } else {
+                                            "Synced chapter".into()
+                                        }
+                                    }),
+                            ),
+                        };
                         entry.progress = Some(ReadCursor {
                             ep_url,
                             ep_title,
                             page: rh.page.max(0) as usize,
                             pages: entry.progress.as_ref().map_or(0, |p| p.pages),
                             at: rh.updated_at,
+                            scroll: rh.scroll.max(0.0),
                         });
+                        if let Some(obj) = entry.manga.as_object_mut() {
+                            obj.insert("_gd_ch_id".into(), json!(rh.chapter_id));
+                            obj.insert("_gd_ch_pct".into(), json!(rh.percent));
+                            obj.insert("_gd_ch_count".into(), json!(rh.chapters_count));
+                            obj.insert("_gd_hist_at".into(), json!(rh.updated_at));
+                        }
+                        resolve_synced_chapter_progress(entry);
                         merged_series += 1;
+                    }
+                }
+                HistWin::Deleted => {
+                    let (desktop_source, _) =
+                        mapper.to_desktop_source(&mb.source, &mb.url, &mb.public_url);
+                    if let Some(target_key) = index.resolve(mb, &desktop_source, entries) {
+                        if let Some(entry) = entries.get_mut(&target_key) {
+                            let local_at = entry.progress.as_ref().map_or(0, |p| p.at);
+                            if win_v > local_at && entry.progress.is_some() {
+                                entry.progress = None;
+                                merged_series += 1;
+                            }
+                        }
                     }
                 }
             }
         }
     }
 
+    // 4. Cross-replica versioned Bookmarks merge
+    if flags.bookmarks {
+        let mut bm_winners: HashMap<(i64, i64), (i64, &RBookmark)> = HashMap::new();
+        for rep in replicas {
+            for bm in &rep.bookmarks {
+                let key = (bm.manga_id, bm.page_id);
+                let v = bm.v.max(bm.created_at);
+                match bm_winners.get(&key) {
+                    Some((prev_v, _)) if *prev_v >= v => {}
+                    _ => {
+                        bm_winners.insert(key, (v, bm));
+                    }
+                }
+            }
+        }
+        for (_, (_, bm)) in bm_winners {
+            let Some(mb) = manga_by_id.get(&bm.manga_id) else {
+                continue;
+            };
+            if mb.source.eq_ignore_ascii_case("LOCAL") {
+                continue;
+            }
+            let entry = find_or_insert_entry(
+                mb,
+                mapper,
+                entries,
+                &mut index,
+                false,
+                bm.created_at,
+                &mut merged_series,
+            );
+            if !entry.bookmarked {
+                entry.bookmarked = true;
+                merged_series += 1;
+            }
+            if !bm.image_url.is_empty() && !bm.image_url.starts_with("http") {
+                entry.saved_marks.insert(bm.image_url.clone());
+            } else {
+                for ch in entry.chapters.iter() {
+                    if let Some(u) = ch.get("url").and_then(|v| v.as_str()) {
+                        let ch_rel = normalize_url_for_android(&mb.source, u);
+                        let cid = stable_chapter_id(&mb.source, u);
+                        let cid_rel = stable_chapter_id(&mb.source, &ch_rel);
+                        if cid == bm.chapter_id
+                            || cid == bm.page_id
+                            || cid_rel == bm.chapter_id
+                            || cid_rel == bm.page_id
+                        {
+                            entry.saved_marks.insert(u.to_string());
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // 5. Cross-replica versioned Tracker scrobblings merge
+    if flags.tracking {
+        let mut sc_winners: HashMap<(i32, i64), (i64, &RScrobbling)> = HashMap::new();
+        for rep in replicas {
+            for sc in &rep.scrobblings {
+                let key = (sc.scrobbler, sc.manga_id);
+                match sc_winners.get(&key) {
+                    Some((prev_v, _)) if *prev_v >= sc.v => {}
+                    _ => {
+                        sc_winners.insert(key, (sc.v, sc));
+                    }
+                }
+            }
+        }
+        for (_, (_, sc)) in sc_winners {
+            let Some(mb) = manga_by_id.get(&sc.manga_id) else {
+                continue;
+            };
+            if mb.source.eq_ignore_ascii_case("LOCAL") {
+                continue;
+            }
+            let entry = find_or_insert_entry(
+                mb,
+                mapper,
+                entries,
+                &mut index,
+                false,
+                1,
+                &mut merged_series,
+            );
+            let tracker = sc.scrobbler as i64;
+            let remote_id = sc.id as i64;
+            let mapped_status = android_status_to_tracker(sc.status.as_deref());
+            if let Some(existing) = entry
+                .track_links
+                .iter_mut()
+                .find(|t| t.tracker == tracker && (t.remote_id == remote_id || remote_id == 0))
+            {
+                if (sc.chapter as f32) > existing.last_read {
+                    existing.last_read = sc.chapter as f32;
+                }
+                if sc.rating > 0.0 {
+                    existing.score = sc.rating;
+                }
+                existing.status = mapped_status;
+                if sc.target_id > 0 && existing.media_id == 0 {
+                    existing.media_id = sc.target_id;
+                }
+            } else {
+                entry.track_links.push(TrackerLink {
+                    tracker,
+                    remote_id,
+                    media_id: sc.target_id,
+                    url: String::new(),
+                    title: mb.title.clone(),
+                    last_read: sc.chapter as f32,
+                    total: 0,
+                    score: sc.rating,
+                    status: mapped_status,
+                    started: 0,
+                    finished: 0,
+                    private: false,
+                });
+                merged_series += 1;
+            }
+        }
+    }
+
+    // 6. Cross-replica versioned Sources merge
+    if flags.sources {
+        let mut src_winners: HashMap<&str, (i64, &RSource)> = HashMap::new();
+        for rep in replicas {
+            for rs in &rep.sources {
+                match src_winners.get(rs.source.as_str()) {
+                    Some((prev_v, _)) if *prev_v >= rs.v => {}
+                    _ => {
+                        src_winners.insert(rs.source.as_str(), (rs.v, rs));
+                    }
+                }
+            }
+        }
+        for (_, (_, rs)) in src_winners {
+            if !rs.enabled {
+                continue;
+            }
+            let (mapped_id, _) = mapper.to_desktop_source(&rs.source, "", "");
+            if let Some(rest) = mapped_id.strip_prefix("rs:") {
+                let brand = rest.split("::").next().unwrap_or(rest).to_string();
+                if !brand.is_empty() && !enabled_rust_sources.contains(&brand) {
+                    enabled_rust_sources.push(brand);
+                }
+            }
+        }
+    }
+
+    // Auto-enable any Rust source brands referenced by synced entries so they open directly
+    // instead of showing a "not installed / Migrate" prompt.
+    for entry in entries.values() {
+        if let Some(brand) = extract_rust_brand(&entry.source) {
+            if !enabled_rust_sources.iter().any(|b| b == brand) {
+                enabled_rust_sources.push(brand.to_string());
+            }
+        }
+    }
+
+    // Prune expired local tombstones (> 180 days)
+    let cutoff = epoch_ms() - TOMBSTONE_TTL_MS;
+    local_tombstones.retain(|t| t.v >= cutoff);
+
     (merged_series, merged_cats)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_mihon_md5_source_ids() {
+        assert_eq!(mihon_source_id("Asura Scans", "en", 1), "6247824327199706550");
+        assert_eq!(mihon_source_id("Weeb Central", "en", 1), "2131019126180322627");
+        assert_eq!(mihon_source_id("Mangago", "en", 1), "2470059397662084186");
+        assert_eq!(mihon_source_id("MANGA Plus by SHUEISHA", "en", 1), "1998944621602463790");
+        assert_eq!(mihon_source_id("Atsumaru", "en", 2), "2327480808438768017");
+        assert_eq!(mihon_source_id("Manga Ball", "en", 1), "1448906013733277368");
+        assert_eq!(mihon_source_id("AllAnime", "en", 1), "4709139914729853090");
+    }
+
+    #[test]
+    fn test_source_mapper_mihon_to_rust_and_back() {
+        let catalog = vec![
+            SourceCatalogEntry {
+                id: "rs:asura_scans::en".into(),
+                name: "Asura Scans".into(),
+                lang: "en".into(),
+                pkg: "kuroha.rust.asura_scans".into(),
+                base_url: "https://asurascans.com".into(),
+            },
+            SourceCatalogEntry {
+                id: "rs:weeb_central::en".into(),
+                name: "Weeb Central".into(),
+                lang: "en".into(),
+                pkg: "kuroha.rust.weeb_central".into(),
+                base_url: "https://weebcentral.com".into(),
+            },
+            SourceCatalogEntry {
+                id: "rs:atsumaru::en".into(),
+                name: "Atsumaru".into(),
+                lang: "en".into(),
+                pkg: "kuroha.rust.atsumaru".into(),
+                base_url: "https://atsu.moe".into(),
+            },
+        ];
+        let mapper = SourceMapper::new(&catalog, true);
+
+        // Android MIHON_<id> -> Desktop rs:<brand>::<lang>
+        assert_eq!(
+            mapper.to_desktop_source("MIHON_6247824327199706550", "/series/foo", "").0,
+            "rs:asura_scans::en"
+        );
+        assert_eq!(
+            mapper.to_desktop_source("MIHON_2131019126180322627", "/series/bar", "").0,
+            "rs:weeb_central::en"
+        );
+        assert_eq!(
+            mapper.to_desktop_source("MIHON_2327480808438768017", "FvDJ1", "").0,
+            "rs:atsumaru::en"
+        );
+
+        // Desktop rs:<brand>::<lang> -> Android MIHON_<id>
+        assert_eq!(
+            mapper.to_android_source("rs:asura_scans::en"),
+            "MIHON_6247824327199706550"
+        );
+        assert_eq!(
+            mapper.to_android_source("rs:weeb_central::en"),
+            "MIHON_2131019126180322627"
+        );
+        assert_eq!(
+            mapper.to_android_source("rs:atsumaru::en"),
+            "MIHON_2327480808438768017"
+        );
+    }
+
+    #[test]
+    fn test_android_roundtrip_preserves_id_and_progress() {
+        let catalog = vec![SourceCatalogEntry {
+            id: "rs:weeb_central::en".into(),
+            name: "Weeb Central".into(),
+            lang: "en".into(),
+            pkg: "kuroha.rust.weeb_central".into(),
+            base_url: "https://weebcentral.com".into(),
+        }];
+        let mapper = SourceMapper::new(&catalog, true);
+        let android_mid = mihon_manga_id("MIHON_2131019126180322627", "/series/01J76/Overgeared");
+        let android_cid = 93018181i64;
+        let remote = Replica {
+            schema: REPLICA_SCHEMA,
+            device_id: "phone".into(),
+            device_name: "Pixel".into(),
+            content: vec!["history".into()],
+            manga: vec![MangaBackup {
+                id: android_mid,
+                title: "Overgeared".into(),
+                alt_titles: None,
+                url: "/series/01J76/Overgeared".into(),
+                public_url: "https://weebcentral.com/series/01J76/Overgeared".into(),
+                rating: -1.0,
+                is_nsfw: false,
+                content_rating: None,
+                cover_url: String::new(),
+                large_cover_url: None,
+                state: None,
+                authors: None,
+                source: "MIHON_2131019126180322627".into(),
+                tags: Vec::new(),
+            }],
+            history: vec![RHistory {
+                manga_id: android_mid,
+                created_at: 1000,
+                updated_at: 2000,
+                chapter_id: android_cid,
+                page: 18,
+                scroll: 0.0,
+                percent: 0.75,
+                chapters_count: 200,
+                deleted_at: 0,
+                v: 2000,
+            }],
+            ..Replica::default()
+        };
+
+        let flags = GDriveContentFlags {
+            favourites: true,
+            history: true,
+            categories: true,
+            bookmarks: true,
+            tracking: true,
+            sources: true,
+        };
+        let mut entries = HashMap::new();
+        let mut cats = Vec::new();
+        let mut enabled = Vec::new();
+        let mut tombs = Vec::new();
+        apply_replicas_to_library(
+            &[remote],
+            &flags,
+            &mapper,
+            &mut entries,
+            &mut cats,
+            &mut enabled,
+            &mut tombs,
+        );
+
+        assert_eq!(entries.len(), 1);
+        let e = entries.values().next().unwrap();
+        assert_eq!(e.source, "rs:weeb_central::en");
+        assert!(enabled.contains(&"weeb_central".to_string()));
+
+        // Re-exporting back to Android must keep exact Android manga_id, source, chapter_id, and percent
+        let out = build_local_replica("desktop", &flags, &mapper, &entries, &cats, &enabled, &tombs);
+        assert_eq!(out.manga.len(), 1);
+        assert_eq!(out.manga[0].id, android_mid);
+        assert_eq!(out.manga[0].source, "MIHON_2131019126180322627");
+        assert_eq!(out.history.len(), 1);
+        assert_eq!(out.history[0].manga_id, android_mid);
+        assert_eq!(out.history[0].chapter_id, android_cid);
+        assert!((out.history[0].percent - 0.75).abs() < 1e-5);
+        assert_eq!(out.history[0].chapters_count, 200);
+    }
+
+    #[test]
+    fn test_total_manga_percent_calculation() {
+        // Desktop stores chapters newest-first: index 0 = Ch 200, index 199 = Ch 1
+        let chapters: Vec<Value> = (1..=200)
+            .rev()
+            .map(|n| json!({ "url": format!("/ch/{n}"), "chapterNumber": n as f64 }))
+            .collect();
+
+        // Chapter 1, 0-based page 2 (3rd page) of 6 -> (0 + 3/6) / 200 = 0.0025 (0.25%, NOT 50%!)
+        let cur_ch1 = ReadCursor {
+            ep_url: "/ch/1".into(),
+            ep_title: "Chapter 1".into(),
+            page: 2,
+            pages: 6,
+            at: 1000,
+            scroll: 0.0,
+        };
+        let p1 = compute_total_manga_percent("MIHON_123", &chapters, &cur_ch1);
+        assert!((p1 - 0.0025).abs() < 1e-6, "got {p1}");
+
+        // Chapter 100, last page (index 5 of 6) -> (99 + 1.0) / 200 = 0.50
+        let cur_ch100 = ReadCursor {
+            ep_url: "/ch/100".into(),
+            ep_title: "Chapter 100".into(),
+            page: 5,
+            pages: 6,
+            at: 2000,
+            scroll: 0.0,
+        };
+        let p100 = compute_total_manga_percent("MIHON_123", &chapters, &cur_ch100);
+        assert!((p100 - 0.50).abs() < 1e-6, "got {p100}");
+
+        // Empty chapters -> PROGRESS_NONE (-1.0), never within-chapter page %
+        let p_empty = compute_total_manga_percent("MIHON_123", &[], &cur_ch1);
+        assert_eq!(p_empty, -1.0);
+    }
+
+    fn mk_empty_replica(dev: &str) -> Replica {
+        Replica {
+            schema: REPLICA_SCHEMA,
+            device_id: dev.into(),
+            device_name: dev.into(),
+            content: vec!["favourites".into(), "history".into()],
+            manga: Vec::new(),
+            categories: Vec::new(),
+            favourites: Vec::new(),
+            history: Vec::new(),
+            bookmarks: Vec::new(),
+            scrobblings: Vec::new(),
+            stats: Vec::new(),
+            feed: Vec::new(),
+            manga_prefs: Vec::new(),
+            prefs: Vec::new(),
+            sources: Vec::new(),
+            tombstones: Vec::new(),
+            source_presets: Vec::new(),
+            installed_extensions: Vec::new(),
+            sandboxed_extensions: None,
+            hidden_images: Vec::new(),
+        }
+    }
+
+    fn mk_mb(id: i64, title: &str, url: &str, source: &str) -> MangaBackup {
+        MangaBackup {
+            id,
+            title: title.into(),
+            alt_titles: None,
+            url: url.into(),
+            public_url: url.into(),
+            rating: -1.0,
+            is_nsfw: false,
+            content_rating: None,
+            cover_url: String::new(),
+            large_cover_url: None,
+            state: None,
+            authors: None,
+            source: source.into(),
+            tags: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn test_cat_default_move_and_cross_replica_lww() {
+        let catalog = vec![SourceCatalogEntry {
+            id: "rs:asura_scans::en".into(),
+            name: "Asura Scans".into(),
+            lang: "en".into(),
+            base_url: "https://asuracomic.net".into(),
+            pkg: String::new(),
+        }];
+        let mapper = SourceMapper::new(&catalog, true);
+        let flags = GDriveContentFlags {
+            favourites: true,
+            history: true,
+            categories: true,
+            bookmarks: true,
+            tracking: true,
+            sources: true,
+        };
+
+        // Replica A (newer Android): moved manga 101 from cat_default -> cat_lol (tombstoned cat_default)
+        // Also has a newer live favourite for manga 202 at v=5000.
+        let mut rep_a = mk_empty_replica("android-new");
+        rep_a.manga.push(mk_mb(101, "Solo Leveling", "/series/solo", "MIHON_6247824327199706550"));
+        rep_a.manga.push(mk_mb(202, "Omniscient Reader", "/series/orv", "MIHON_6247824327199706550"));
+        rep_a.categories.push(RCategory {
+            uid: "cat_lol".into(),
+            title: "LoL".into(),
+            sort_key: 1,
+            order: "NEWEST".into(),
+            track: true,
+            download_new_chapters: false,
+            is_visible_in_library: true,
+            created_at: 1000,
+            deleted_at: 0,
+            v: 1000,
+        });
+        rep_a.favourites.push(RFavourite {
+            manga_id: 101,
+            category_uid: "cat_lol".into(),
+            sort_key: 0,
+            is_pinned: false,
+            created_at: 1000,
+            deleted_at: 0,
+            v: 2000,
+        });
+        rep_a.tombstones.push(RTombstone {
+            table: "favourites".into(),
+            key: "101:cat_default".into(),
+            v: 2500,
+        });
+        rep_a.favourites.push(RFavourite {
+            manga_id: 202,
+            category_uid: "cat_lol".into(),
+            sort_key: 0,
+            is_pinned: false,
+            created_at: 1000,
+            deleted_at: 0,
+            v: 5000,
+        });
+
+        // Replica B (older stale replica): tombstoned manga 202 at v=3000 (< 5000)
+        let mut rep_b = mk_empty_replica("android-old");
+        rep_b.manga.push(mk_mb(202, "Omniscient Reader", "/series/orv", "MIHON_6247824327199706550"));
+        rep_b.tombstones.push(RTombstone {
+            table: "favourites".into(),
+            key: "202:cat_lol".into(),
+            v: 3000,
+        });
+
+        let mut entries = HashMap::new();
+        let mut categories = Vec::new();
+        let mut enabled_sources = Vec::new();
+        let mut local_tombstones = Vec::new();
+
+        apply_replicas_to_library(
+            &[rep_a, rep_b],
+            &flags,
+            &mapper,
+            &mut entries,
+            &mut categories,
+            &mut enabled_sources,
+            &mut local_tombstones,
+        );
+
+        let solo = entries.values().find(|e| e.title() == "Solo Leveling").expect("solo exists");
+        assert!(solo.pinned, "cat_default tombstone must NOT unpin manga moved to LoL");
+        assert_eq!(solo.shelves.len(), 1);
+        assert_eq!(solo.added_at, 1000);
+
+        let orv = entries.values().find(|e| e.title() == "Omniscient Reader").expect("orv exists");
+        assert!(orv.pinned, "stale tombstone v=3000 must NOT clobber newer live fav v=5000");
+        assert_eq!(orv.shelves.len(), 1);
+    }
+
+    #[test]
+    fn test_scroll_roundtrip_and_chapter_resolution() {
+        let catalog = vec![SourceCatalogEntry {
+            id: "rs:asura_scans::en".into(),
+            name: "Asura Scans".into(),
+            lang: "en".into(),
+            base_url: "https://asuracomic.net".into(),
+            pkg: String::new(),
+        }];
+        let mapper = SourceMapper::new(&catalog, true);
+        let flags = GDriveContentFlags {
+            favourites: true,
+            history: true,
+            categories: true,
+            bookmarks: true,
+            tracking: true,
+            sources: true,
+        };
+
+        let src = "MIHON_6247824327199706550";
+        let ch_id = stable_chapter_id(src, "/ch/42");
+        let mut rep = mk_empty_replica("android");
+        rep.manga.push(mk_mb(777, "Tower of God", "/series/tog", src));
+        rep.history.push(RHistory {
+            manga_id: 777,
+            created_at: 1000,
+            updated_at: 5000,
+            chapter_id: ch_id,
+            page: 7,
+            scroll: 412.5,
+            percent: 0.42,
+            chapters_count: 100,
+            deleted_at: 0,
+            v: 5000,
+        });
+
+        let mut entries = HashMap::new();
+        let mut categories = Vec::new();
+        let mut enabled_sources = Vec::new();
+        let mut local_tombstones = Vec::new();
+
+        apply_replicas_to_library(
+            &[rep],
+            &flags,
+            &mapper,
+            &mut entries,
+            &mut categories,
+            &mut enabled_sources,
+            &mut local_tombstones,
+        );
+
+        let tog = entries.values_mut().next().expect("tog entry");
+        let cur = tog.progress.as_ref().expect("progress synced");
+        assert_eq!(cur.page, 7);
+        assert!((cur.scroll - 412.5).abs() < 1e-3);
+        assert!(cur.ep_url.contains("#ch-"));
+
+        // Now simulate chapters loading in series_detail.rs
+        tog.chapters = std::sync::Arc::new(vec![
+            json!({ "url": "/ch/43", "name": "Chapter 43" }),
+            json!({ "url": "/ch/42", "name": "Chapter 42" }),
+            json!({ "url": "/ch/41", "name": "Chapter 41" }),
+        ]);
+        resolve_synced_chapter_progress(tog);
+        let cur2 = tog.progress.as_ref().unwrap();
+        assert_eq!(cur2.ep_url, "/ch/42");
+        assert_eq!(cur2.ep_title, "Chapter 42");
+        assert!((cur2.scroll - 412.5).abs() < 1e-3);
+
+        // Build local replica and verify scroll is preserved on upload
+        let out = build_local_replica("desk", &flags, &mapper, &entries, &categories, &enabled_sources, &local_tombstones);
+        assert_eq!(out.history.len(), 1);
+        assert!((out.history[0].scroll - 412.5).abs() < 1e-3);
+    }
+
+    #[test]
+    fn test_no_cross_source_title_collision() {
+        let catalog = vec![
+            SourceCatalogEntry {
+                id: "rs:asura_scans::en".into(),
+                name: "Asura Scans".into(),
+                lang: "en".into(),
+                base_url: "https://asuracomic.net".into(),
+                pkg: String::new(),
+            },
+            SourceCatalogEntry {
+                id: "rs:weebcentral::en".into(),
+                name: "Weeb Central".into(),
+                lang: "en".into(),
+                base_url: "https://weebcentral.com".into(),
+                pkg: String::new(),
+            },
+        ];
+        let mapper = SourceMapper::new(&catalog, true);
+        let flags = GDriveContentFlags {
+            favourites: true,
+            history: true,
+            categories: true,
+            bookmarks: true,
+            tracking: true,
+            sources: true,
+        };
+
+        let mut rep = mk_empty_replica("android");
+        rep.manga.push(mk_mb(1, "Nano Machine", "/asura/nano", "MIHON_6247824327199706550"));
+        rep.manga.push(mk_mb(2, "Nano Machine", "/wc/nano", "MIHON_2131019126180322627"));
+        rep.favourites.push(RFavourite {
+            manga_id: 1,
+            category_uid: "cat_default".into(),
+            sort_key: 0,
+            is_pinned: false,
+            created_at: 1000,
+            deleted_at: 0,
+            v: 1000,
+        });
+        rep.favourites.push(RFavourite {
+            manga_id: 2,
+            category_uid: "cat_default".into(),
+            sort_key: 0,
+            is_pinned: false,
+            created_at: 1000,
+            deleted_at: 0,
+            v: 1000,
+        });
+
+        let mut entries = HashMap::new();
+        let mut categories = Vec::new();
+        let mut enabled_sources = Vec::new();
+        let mut local_tombstones = Vec::new();
+
+        apply_replicas_to_library(
+            &[rep],
+            &flags,
+            &mapper,
+            &mut entries,
+            &mut categories,
+            &mut enabled_sources,
+            &mut local_tombstones,
+        );
+
+        assert_eq!(entries.len(), 2, "same title on different sources must stay separate");
+    }
 }

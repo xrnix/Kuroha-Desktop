@@ -485,6 +485,7 @@ pub fn remap_cursor(p: &ReadCursor, old: &[Value], new: &[Value]) -> Option<Read
         page: p.page,
         pages: p.pages,
         at: p.at,
+        scroll: p.scroll,
     })
 }
 
@@ -497,6 +498,7 @@ fn test_migration_maps_episodes_by_num_and_title() {
         page: 4,
         pages: 24,
         at: 2,
+        scroll: 0.0,
     };
     let prev_list = vec![json!({"url":"/src-a/ep-8","name":"Ep. 8","chapterNumber":8.0})];
     let next_list = vec![
