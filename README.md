@@ -2,7 +2,7 @@
 
 **Kuroha** is a free, open-source, native desktop manga, manhwa, and manhua reader built with **Rust** and **GPUI**. It is designed as a fast, local-first desktop app with SQLite persistence, a native pure-Rust source engine, optional Mihon/Tachiyomi extension compatibility, offline archiving, and true cross-platform sync with [Kuroha for Android](https://github.com/xrnix/Kuroha).
 
-> **Beta Notice:** Kuroha Desktop is in active **beta** (`v0.8.4`). Core reading, library, offline downloads, extension repositories, trackers, and cross-platform sync are in place, though source-specific quirks or rough edges can still happen. Please report issues on [GitHub Issues](https://github.com/xrnix/Kuroha-Desktop/issues).
+> **Beta Notice:** Kuroha Desktop is in active **beta** (`v0.8.5`). Core reading, library, offline downloads, extension repositories, trackers, and cross-platform sync are in place, though source-specific quirks or rough edges can still happen. Please report issues on [GitHub Issues](https://github.com/xrnix/Kuroha-Desktop/issues).
 
 ---
 
@@ -15,8 +15,8 @@
 
 ### Dual Source Engine (Zero Baked-In Sources)
 - **No Preloaded Sites**: Kuroha ships with **no baked-in source URLs or content repositories**. You choose and add your own extension repositories in **Extensions**.
-- **Pure-Rust Engine (`kuroha-sources`)**: Executes native Tier 1 CMS parsers, Tier 2 declarative specs, and Tier 3 sandboxed QuickJS scripts natively in Rust with minimal memory overhead. Supports Ed25519-signed Kuroha repositories (`index.json`) with unified multi-language brand grouping and mirror selection.
-- **Mihon / Tachiyomi Compatibility**: Optionally run Android extension JARs (`index.min.json` / `index.pb` repos) inside an isolated, memory-capped JVM bridge. Choose **Rust Only**, **JVM Only**, or **Both** in Settings—inactive engines stay at 0 MB RAM.
+- **Pure-Rust Engine (`kuroha-sources`)**: Executes native Tier 1 CMS parsers, Tier 2 declarative specs, and Tier 3 sandboxed QuickJS scripts natively in Rust with warm HTTP/2 connection pooling, gzip/ETag catalog caching, and cached CSS/regex parsing. Supports Ed25519-signed Kuroha repositories (`index.json`) with unified multi-language brand grouping and mirror selection.
+- **Mihon / Tachiyomi Compatibility & Auto-Mapping**: Optionally run Android extension JARs (`index.min.json` / `index.pb` repos) inside an isolated, memory-capped JVM bridge. Choose **Rust Only**, **JVM Only**, or **Both** in Settings—inactive engines stay at 0 MB RAM, and switching between **Rust Only** and **JVM Only** automatically maps existing library sources to the active engine without manual migration.
 - **Embedded Challenge WebView**: Handle Cloudflare or site verification challenges directly inside an embedded WebView (`wry`).
 
 ### Cross-Platform Sync, Trackers & Backups
@@ -49,17 +49,17 @@ Download the latest build for your platform from [GitHub Releases](https://githu
 
 ### Linux (Flatpak — recommended)
 ```bash
-flatpak install --user Kuroha-0.8.4-linux-x86_64.flatpak
+flatpak install --user Kuroha-0.8.5-linux-x86_64.flatpak
 flatpak run kuroha.xrnix.app
 ```
 
-For a portable install, extract `Kuroha-0.8.4-linux-x86_64.tar.gz` anywhere and run `Kuroha/bin/kuroha-reader`.
+For a portable install, extract `Kuroha-0.8.5-linux-x86_64.tar.gz` anywhere and run `Kuroha/bin/kuroha-reader`.
 
 ### Windows
-Run `Kuroha-Setup-0.8.4-windows-x86_64.exe` (installs to `Program Files\Kuroha` by default), or extract `Kuroha-0.8.4-windows-x86_64.zip` and run `Kuroha\kuroha-reader.exe`.
+Run `Kuroha-Setup-0.8.5-windows-x86_64.exe` (installs to `Program Files\Kuroha` by default), or extract `Kuroha-0.8.5-windows-x86_64.zip` and run `Kuroha\kuroha-reader.exe`.
 
 ### macOS (Apple Silicon)
-Open `Kuroha-0.8.4-macos-arm64.dmg` and drag **Kuroha** into **Applications**. Release builds are ad-hoc signed; if Gatekeeper blocks the first launch, right-click **Kuroha** and choose **Open**.
+Open `Kuroha-0.8.5-macos-arm64.dmg` and drag **Kuroha** into **Applications**. Release builds are ad-hoc signed; if Gatekeeper blocks the first launch, right-click **Kuroha** and choose **Open**.
 
 ---
 
@@ -134,7 +134,7 @@ cargo test --workspace
 | Generic Name | Manga Reader |
 | Package ID | `kuroha.xrnix.app` |
 | Install Directory | `Kuroha` |
-| Current Release | `v0.8.4` (Beta) — see [CHANGELOG.md](CHANGELOG.md) |
+| Current Release | `v0.8.5` (Beta) — see [CHANGELOG.md](CHANGELOG.md) |
 
 ---
 

@@ -4,6 +4,28 @@ All notable changes to **Kuroha Desktop** (`kuroha.xrnix.app`) are documented in
 
 ---
 
+## [0.8.5] — 2026-12-16
+
+All-platform release for Linux (Flatpak + Tarball), Windows (Installer + Portable), and macOS (Apple Silicon DMG).
+
+### Source Engine & Performance
+- **Automatic Rust ↔ JVM Source Mapping**: Switching between **Rust Only** and **JVM Only** in Settings now automatically remaps existing library sources to the matching source on the active engine—opening titles cleanly without a migration popup (disabled in **Both** mode).
+- **Faster Rust Source Loading**:
+  - Switched Rust catalog fetches from `identity` to `gzip`/`deflate` (~8.5× smaller payload), added `If-None-Match` ETag (`304 Not Modified`) caching and a 6-hour startup fresh-cache skip, and reused the existing warm `HttpClient` across catalog reloads.
+  - Raised per-host HTTP concurrency gate from 2 to 6 (with automatic HTTP 429 throttling), tuned connection pooling (`pool_max_idle_per_host(12)`, `120s` idle timeout), increased cover grid concurrency from 2 to 6, and scaled the Rust source Tokio runtime from 2 to 4 worker threads.
+  - Cached compiled CSS `Selector`s and chapter-number `Regex`es in `kuroha-sources::html`, and avoided full `BrandGroup` cloning on every RPC/image call.
+
+### Google Drive Sync (Android ↔ Desktop Parity)
+- **Full Library & Category Sync**: Uncategorized pinned library titles now emit and merge cleanly via Android's `t:Default` category, Read Later syncs to `t:Read Later`, and `ShelfCategory.sync_uid` persists Android category UIDs verbatim across SQLite migrations.
+- **Full Tracking Section Sync**: Fixed Android ↔ Desktop `ScrobblerService` ID mapping (`Shikimori`, `AniList`, `MAL`, `Kitsu`, `MangaBaka`), added `_gd_id` fallback for Android scrobblings absent from `rep.manga`, included tracked-only titles in **Library → Tracking**, and bumped merge epoch to `v4`.
+
+### UI, Series Preview & Feed
+- **Series Detail Preview Overhaul**: Redesigned manga preview layout with a distinct hero/metadata card, cleaner action bar, and improved chapter list presentation.
+- **Feed Cutoff Fix & Check Updates**: Feed now filters out chapters released before you added or started reading a series (`started_at = min(added_at, first_read_at)`) and includes a **Check Updates** button directly in the Feed header.
+- **App-Wide UI Standardization**: Unified card radii (`12px`), surfaces, hairline borders, and accent headers across Home, Feed, History, Series Detail, and Settings.
+
+---
+
 ## [0.8.4] — 2026-12-15
 
 All-platform release for Linux (Flatpak + Tarball), Windows (Installer + Portable), and macOS (Apple Silicon DMG).

@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-VERSION="${1:-0.8.4}"
+VERSION="${1:-0.8.5}"
 ARCH="${2:-arm64}"
 STAGE_DIR="dist/macos-stage"
 APP_BUNDLE="${STAGE_DIR}/Kuroha.app"

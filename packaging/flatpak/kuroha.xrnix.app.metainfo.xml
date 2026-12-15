@@ -20,6 +20,11 @@
   <url type="bugtracker">https://github.com/xrnix/Kuroha-Desktop/issues</url>
   <content_rating type="oars-1.1" />
   <releases>
+    <release version="0.8.5" date="2026-12-16">
+      <description>
+        <p>Automatic Rust ↔ JVM source engine mapping, redesigned Series Detail preview, Feed cutoff fix with Check Updates action, full Android ↔ Desktop Google Drive library, category, and tracker sync parity, app-wide UI standardization, and major Rust source load-time optimizations.</p>
+      </description>
+    </release>
     <release version="0.8.4" date="2026-12-15">
       <description>
         <p>Cross-platform Google Drive sync parity with exact page-level progress and debounced auto-sync, redesigned Command Palette, direct random-source Surprise me with NSFW toggle, cleaner Sync settings, Atsumaru page ordering fix, and parser/cache improvements.</p>
