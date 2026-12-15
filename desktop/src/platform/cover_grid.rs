@@ -21,7 +21,7 @@ const COVER_DIMS: (u32, u32) = ((TILE_W * 1.5) as u32, (CARD_COVER_H * 1.5) as u
 const ICON_DIMS: (u32, u32) = (88, 88);
 
 static DISK_CACHE_ROOT: OnceLock<PathBuf> = OnceLock::new();
-static COVER_FETCH_GATE: async_lock::Semaphore = async_lock::Semaphore::new(2);
+static COVER_FETCH_GATE: async_lock::Semaphore = async_lock::Semaphore::new(6);
 
 pub fn grid(width: f32, pad: f32, gap: f32, min: f32) -> (usize, f32) {
     let usable = (width / crate::ui_scale() - 2.0 * pad).max(min);

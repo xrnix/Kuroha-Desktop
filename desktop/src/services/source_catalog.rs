@@ -139,6 +139,8 @@ impl ExtensionRegistry {
             if !has_jvm {
                 self.ready = false;
                 Self::bootstrap_bundles(cx);
+            } else {
+                self.remap_library_sources(cx);
             }
         }
         cx.notify();
@@ -178,16 +180,24 @@ impl ExtensionRegistry {
                 return Some(());
             }
 
+            let mut cache_loaded = false;
             if !force_network {
                 if let Some(engine) = host_ref.rust_engine() {
                     let cached = cx
                         .background_executor()
-                        .spawn(async move { engine.load_from_cache() })
+                        .spawn(async move {
+                            let fresh = engine.is_cache_fresh(std::time::Duration::from_secs(6 * 3600));
+                            engine.load_from_cache().map(|brands| (brands, fresh))
+                        })
                         .await;
-                    if let Ok(brands) = cached {
+                    if let Ok((brands, fresh)) = cached {
+                        cache_loaded = true;
                         let _ = weak.update(cx, |reg, cx| {
                             reg.apply_rust_brands(brands, cx);
                         });
+                        if fresh {
+                            return Some(());
+                        }
                     }
                 }
             } else {
@@ -202,13 +212,20 @@ impl ExtensionRegistry {
             };
             let fetched = cx
                 .background_executor()
-                .spawn(async move { engine.fetch_and_load(&url) })
+                .spawn(async move {
+                    if force_network || !cache_loaded {
+                        engine.fetch_and_load(&url).map(Some)
+                    } else {
+                        engine.fetch_and_load_if_changed(&url)
+                    }
+                })
                 .await;
 
             let _ = weak.update(cx, |reg, cx| match fetched {
-                Ok(brands) => {
+                Ok(Some(brands)) => {
                     reg.apply_rust_brands(brands, cx);
                 }
+                Ok(None) => {}
                 Err(err) => {
                     if reg.rust_brands.is_empty() {
                         reg.rust_status = format!("Catalog error: {err}").into();
@@ -330,6 +347,7 @@ impl ExtensionRegistry {
             .cloned()
             .collect();
         self.rebuild_enabled_rust_sources(&enabled);
+        self.remap_library_sources(cx);
     }
 
     fn rebuild_combined_index(&mut self, mode: SourceEngineMode) {
@@ -440,6 +458,7 @@ impl ExtensionRegistry {
                 {
                     reg.status = SharedString::default();
                 }
+                reg.remap_library_sources(cx);
                 cx.notify();
             })
             .ok()
@@ -459,6 +478,212 @@ impl ExtensionRegistry {
         })
     }
 
+    /// Auto-map a stored source ID from the inactive engine to the matching installed source
+    /// on the active engine when in `RustOnly` or `JvmOnly` mode. Disabled in `Both` mode.
+    pub fn auto_map_source(&self, id: &str, name: &str) -> Option<SourceHandle> {
+        let mode = self.host.mode();
+        if mode == SourceEngineMode::Both || self.sources.is_empty() {
+            return None;
+        }
+        use crate::data::gdrive_sync::{mihon_alias_names, mihon_source_id, norm_source_key};
+
+        let is_stored_rust = id.starts_with("rs:");
+        let mut best: Option<(u32, &CatalogSource)> = None;
+
+        if is_stored_rust && mode == SourceEngineMode::JvmOnly {
+            let rest = id.strip_prefix("rs:").unwrap_or("");
+            let (brand_raw, want_lang) = rest.split_once("::").unwrap_or((rest, "en"));
+            let want_lang = want_lang.trim().to_ascii_lowercase();
+            let norm_name = norm_source_key(name);
+            let norm_brand = norm_source_key(brand_raw);
+
+            let mut candidate_norms: HashSet<String> = HashSet::new();
+            let mut candidate_names: Vec<String> = Vec::new();
+            for raw in [name.trim(), brand_raw.trim()] {
+                if !raw.is_empty() {
+                    candidate_names.push(raw.to_string());
+                }
+            }
+            if !norm_name.is_empty() {
+                candidate_norms.insert(norm_name.clone());
+                for &alias in mihon_alias_names(&norm_name) {
+                    candidate_names.push(alias.to_string());
+                    candidate_norms.insert(norm_source_key(alias));
+                }
+            }
+            if !norm_brand.is_empty() {
+                candidate_norms.insert(norm_brand.clone());
+                for &alias in mihon_alias_names(&norm_brand) {
+                    candidate_names.push(alias.to_string());
+                    candidate_norms.insert(norm_source_key(alias));
+                }
+            }
+
+            let mut candidate_mihon_ids: HashSet<String> = HashSet::new();
+            let langs: Vec<&str> = {
+                let mut l = Vec::new();
+                if !want_lang.is_empty() {
+                    l.push(want_lang.as_str());
+                }
+                if want_lang != "en" {
+                    l.push("en");
+                }
+                if want_lang != "all" {
+                    l.push("all");
+                }
+                l
+            };
+            for cname in &candidate_names {
+                for &l in &langs {
+                    for ver in 1..=4 {
+                        candidate_mihon_ids.insert(mihon_source_id(cname, l, ver));
+                    }
+                }
+            }
+
+            for entry in &self.sources {
+                if is_rust_pkg(&entry.pkg) {
+                    continue;
+                }
+                let elang = entry.lang.trim().to_ascii_lowercase();
+                let lang_exact = !want_lang.is_empty() && elang == want_lang;
+                let lang_compat = lang_exact || elang == "en" || elang == "all";
+                let entry_norm = norm_source_key(&entry.name);
+                let entry_head_norm = entry
+                    .name
+                    .split_once('(')
+                    .map(|(h, _)| norm_source_key(h))
+                    .unwrap_or_default();
+
+                let score = if candidate_mihon_ids.contains(&entry.id) {
+                    if lang_exact { 100 } else { 90 }
+                } else if (!entry_norm.is_empty() && candidate_norms.contains(&entry_norm))
+                    || (!entry_head_norm.is_empty() && candidate_norms.contains(&entry_head_norm))
+                {
+                    if lang_exact {
+                        80
+                    } else if lang_compat {
+                        70
+                    } else {
+                        60
+                    }
+                } else {
+                    0
+                };
+                if score > best.map_or(0, |(s, _)| s) {
+                    best = Some((score, entry));
+                }
+            }
+        } else if !is_stored_rust && mode == SourceEngineMode::RustOnly {
+            let norm_name = norm_source_key(name);
+            let mut target_norms: HashSet<String> = HashSet::new();
+            if !norm_name.is_empty() {
+                target_norms.insert(norm_name.clone());
+                for &alias in mihon_alias_names(&norm_name) {
+                    target_norms.insert(norm_source_key(alias));
+                }
+            }
+
+            for entry in &self.sources {
+                if !is_rust_pkg(&entry.pkg) {
+                    continue;
+                }
+                let elang = entry.lang.trim().to_ascii_lowercase();
+                let entry_norm = norm_source_key(&entry.name);
+                let entry_brand = entry
+                    .id
+                    .strip_prefix("rs:")
+                    .and_then(|r| r.split("::").next())
+                    .map(norm_source_key)
+                    .unwrap_or_default();
+
+                let mut name_variants: Vec<String> = Vec::new();
+                if !entry.name.trim().is_empty() {
+                    name_variants.push(entry.name.trim().to_string());
+                    if let Some((h, _)) = entry.name.split_once('(') {
+                        let h = h.trim();
+                        if !h.is_empty() && h != entry.name.trim() {
+                            name_variants.push(h.to_string());
+                        }
+                    }
+                    let ns = entry.name.replace(' ', "");
+                    if !ns.is_empty() && ns != entry.name {
+                        name_variants.push(ns);
+                    }
+                }
+                for &alias in mihon_alias_names(&entry_norm) {
+                    name_variants.push(alias.to_string());
+                }
+                for &alias in mihon_alias_names(&entry_brand) {
+                    name_variants.push(alias.to_string());
+                }
+
+                let mut langs = Vec::new();
+                if !elang.is_empty() {
+                    langs.push(elang.as_str());
+                }
+                if elang != "en" {
+                    langs.push("en");
+                }
+                if elang != "all" {
+                    langs.push("all");
+                }
+
+                let mut md5_hit = false;
+                'outer: for nv in &name_variants {
+                    for &l in &langs {
+                        for ver in 1..=4 {
+                            if mihon_source_id(nv, l, ver) == id {
+                                md5_hit = true;
+                                break 'outer;
+                            }
+                        }
+                    }
+                }
+
+                let name_hit = (!entry_norm.is_empty() && target_norms.contains(&entry_norm))
+                    || (!entry_brand.is_empty() && target_norms.contains(&entry_brand));
+
+                let score = if md5_hit {
+                    if elang == "en" || elang == "all" { 100 } else { 95 }
+                } else if name_hit {
+                    if elang == "en" || elang == "all" { 80 } else { 70 }
+                } else {
+                    0
+                };
+                if score > best.map_or(0, |(s, _)| s) {
+                    best = Some((score, entry));
+                }
+            }
+        }
+
+        best.map(|(_, meta)| SourceHandle {
+            host: self.host.clone(),
+            id: meta.id.clone(),
+            name: meta.name.clone(),
+            lang: meta.lang.clone(),
+            base_url: meta.base_url.clone(),
+            installed: true,
+        })
+    }
+
+    pub fn remap_library_sources(&self, cx: &mut Context<Self>) {
+        if self.host.mode() == SourceEngineMode::Both || self.sources.is_empty() {
+            return;
+        }
+        let _ = self.store.update(cx, |store, cx| {
+            store.remap_sources_for_engine(
+                |id, name| {
+                    if self.source(id).is_some() {
+                        return None;
+                    }
+                    self.auto_map_source(id, name).map(|h| (h.id, h.name))
+                },
+                cx,
+            );
+        });
+    }
+
     pub fn find_by_folder(&self, dir: &str) -> Option<SourceHandle> {
         let matched = self.sources.iter().find(|entry| {
             let label = format!("{} ({})", entry.name, entry.lang.to_uppercase());
@@ -468,14 +693,16 @@ impl ExtensionRegistry {
     }
 
     pub fn resolve_source_or_stub(&self, id: &str, name: &str) -> SourceHandle {
-        self.source(id).unwrap_or_else(|| SourceHandle {
-            host: self.host.clone(),
-            id: id.into(),
-            name: name.into(),
-            lang: String::new(),
-            base_url: String::new(),
-            installed: false,
-        })
+        self.source(id)
+            .or_else(|| self.auto_map_source(id, name))
+            .unwrap_or_else(|| SourceHandle {
+                host: self.host.clone(),
+                id: id.into(),
+                name: name.into(),
+                lang: String::new(),
+                base_url: String::new(),
+                installed: false,
+            })
     }
 
     pub fn languages(&self, pkg: &str) -> Vec<String> {

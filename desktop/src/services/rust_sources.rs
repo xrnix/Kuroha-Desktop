@@ -33,18 +33,41 @@ fn catalog_http_agent() -> &'static ureq::Agent {
 }
 
 fn fetch_catalog_text(url: &str, timeout_secs: u64) -> Result<String, String> {
+    match fetch_catalog_conditional(url, timeout_secs, None)? {
+        Some((body, _)) => Ok(body),
+        None => Err("unexpected 304 Not Modified without ETag".into()),
+    }
+}
+
+fn fetch_catalog_conditional(
+    url: &str,
+    timeout_secs: u64,
+    if_none_match: Option<&str>,
+) -> Result<Option<(String, Option<String>)>, String> {
     if !url.starts_with("https://") && !url.starts_with("http://") {
         return Err("fetch catalog failed: URL must start with http:// or https://".into());
     }
-    let mut resp = catalog_http_agent()
+    let mut req = catalog_http_agent()
         .get(url)
         .config()
         .timeout_global(Some(Duration::from_secs(timeout_secs)))
         .build()
-        .header("User-Agent", "Kuroha-Desktop/0.8.1")
-        .header("Accept-Encoding", "identity")
+        .header("User-Agent", "Kuroha-Desktop/0.8.5")
+        .header("Accept-Encoding", "gzip, deflate");
+    if let Some(etag) = if_none_match.filter(|s| !s.trim().is_empty()) {
+        req = req.header("If-None-Match", etag.trim());
+    }
+    let mut resp = req
         .call()
         .map_err(|e| format!("fetch catalog failed: {e}"))?;
+    if resp.status().as_u16() == 304 {
+        return Ok(None);
+    }
+    let etag = resp
+        .headers()
+        .get("etag")
+        .and_then(|v| v.to_str().ok())
+        .map(str::to_string);
     let content_encoding = resp
         .headers()
         .get("content-encoding")
@@ -74,7 +97,8 @@ fn fetch_catalog_text(url: &str, timeout_secs: u64) -> Result<String, String> {
     } else {
         bytes
     };
-    String::from_utf8(decoded).map_err(|e| format!("catalog is not valid UTF-8: {e}"))
+    let text = String::from_utf8(decoded).map_err(|e| format!("catalog is not valid UTF-8: {e}"))?;
+    Ok(Some((text, etag)))
 }
 
 fn url_path_ends_with_pb(url: &str) -> bool {
@@ -229,7 +253,7 @@ fn cleanup_stale_tmp_files(tmp_dir: PathBuf) {
 impl RustSourceEngine {
     pub fn new(data_dir: PathBuf) -> Self {
         let rt = tokio::runtime::Builder::new_multi_thread()
-            .worker_threads(2)
+            .worker_threads(4)
             .thread_stack_size(1024 * 1024)
             .thread_name("kuroha-rust-src")
             .enable_all()
@@ -292,6 +316,23 @@ impl RustSourceEngine {
         self.cache_dir.join("index.json")
     }
 
+    fn etag_cache_path(&self) -> PathBuf {
+        self.cache_dir.join("index.etag")
+    }
+
+    pub fn is_cache_fresh(&self, max_age: Duration) -> bool {
+        let check_path = if self.etag_cache_path().exists() {
+            self.etag_cache_path()
+        } else {
+            self.index_cache_path()
+        };
+        std::fs::metadata(&check_path)
+            .and_then(|m| m.modified())
+            .ok()
+            .and_then(|mtime| mtime.elapsed().ok())
+            .is_some_and(|age| age < max_age)
+    }
+
     pub fn clear(&self) {
         *self.registry.write().unwrap_or_else(|e| e.into_inner()) = None;
         self.brands.write().unwrap_or_else(|e| e.into_inner()).clear();
@@ -311,15 +352,52 @@ impl RustSourceEngine {
             self.clear();
             return Err("No activation link configured".into());
         }
-        let body = fetch_catalog_text(target, 30)?;
+        let (body, etag) = fetch_catalog_conditional(target, 30, None)?
+            .ok_or_else(|| "unexpected empty catalog response".to_string())?;
+        if let Some(tag) = etag {
+            let _ = atomic_write(&self.etag_cache_path(), tag.as_bytes());
+        }
         self.install_signed_json(&body, true)
+    }
+
+    /// Fetch catalog using `If-None-Match` when an ETag is cached.
+    /// Returns `Ok(None)` on `304 Not Modified` without rebuilding the registry or HTTP pool.
+    pub fn fetch_and_load_if_changed(&self, url: &str) -> Result<Option<Vec<BrandGroup>>, String> {
+        let target = url.trim();
+        if target.is_empty() {
+            self.clear();
+            return Err("No activation link configured".into());
+        }
+        let cached_etag = std::fs::read_to_string(self.etag_cache_path()).ok();
+        let Some((body, etag)) =
+            fetch_catalog_conditional(target, 30, cached_etag.as_deref())?
+        else {
+            if let Some(tag) = cached_etag {
+                let _ = atomic_write(&self.etag_cache_path(), tag.as_bytes());
+            }
+            return Ok(None);
+        };
+        if let Some(tag) = etag {
+            let _ = atomic_write(&self.etag_cache_path(), tag.as_bytes());
+        }
+        self.install_signed_json(&body, true).map(Some)
     }
 
     fn install_signed_json(&self, raw: &str, persist_cache: bool) -> Result<Vec<BrandGroup>, String> {
         let signed: SignedIndex =
             serde_json::from_str(raw).map_err(|e| format!("invalid signed index JSON: {e}"))?;
-        let reg = SourceRegistry::from_signed_index(&signed, PINNED_PUBLIC_KEY_B64, 25)
-            .map_err(|e| format!("Ed25519 verification failed: {e}"))?;
+        let existing_http = self
+            .registry
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+            .map(|r| r.http_client().clone());
+        let reg = if let Some(http) = existing_http {
+            SourceRegistry::from_signed_index_with_http(&signed, PINNED_PUBLIC_KEY_B64, http)
+        } else {
+            SourceRegistry::from_signed_index(&signed, PINNED_PUBLIC_KEY_B64, 25)
+        }
+        .map_err(|e| format!("Ed25519 verification failed: {e}"))?;
         drop(signed);
         // Re-hydrate any previously solved Cloudflare clearances & browser-only hosts into the new HttpClient.
         if let Some(fetcher) = GLOBAL_BROWSER_FETCHER.get() {
@@ -410,28 +488,7 @@ impl RustSourceEngine {
         }
     }
 
-    fn resolve_brand_and_config(&self, source_field: &str) -> Result<(BrandGroup, SourceConfig), BridgeError> {
-        let (brand_or_raw, lang) = parse_rust_source_id(source_field)
-            .ok_or_else(|| BridgeError::Failed(format!("not a rust source: {source_field}")))?;
-
-        let brand = {
-            let brands = self.brands.read().unwrap_or_else(|e| e.into_inner());
-            let idx = self.brand_index.read().unwrap_or_else(|e| e.into_inner());
-            idx.get(brand_or_raw)
-                .and_then(|&i| brands.get(i))
-                .cloned()
-                .ok_or_else(|| BridgeError::Failed(format!("Rust source not found: {brand_or_raw}")))?
-        };
-
-        let prefs = self
-            .brand_prefs
-            .read()
-            .unwrap_or_else(|e| e.into_inner())
-            .get(&brand.brand_id)
-            .cloned()
-            .unwrap_or_default();
-
-        // Pick variant matching chosen domain + language first, then language, then first variant.
+    fn pick_variant(brand: &BrandGroup, lang: &str, prefs: &BrandPrefs) -> Result<SourceConfig, BridgeError> {
         let mut cfg = if !prefs.domain.is_empty() {
             brand
                 .variants
@@ -457,7 +514,53 @@ impl RustSourceEngine {
         } else if !prefs.domain.is_empty() {
             cfg.base_url = prefs.domain.clone();
         }
+        Ok(cfg)
+    }
 
+    fn resolve_config(&self, source_field: &str) -> Result<SourceConfig, BridgeError> {
+        let (brand_or_raw, lang) = parse_rust_source_id(source_field)
+            .ok_or_else(|| BridgeError::Failed(format!("not a rust source: {source_field}")))?;
+
+        let brands = self.brands.read().unwrap_or_else(|e| e.into_inner());
+        let idx = self.brand_index.read().unwrap_or_else(|e| e.into_inner());
+        let brand = idx
+            .get(brand_or_raw)
+            .and_then(|&i| brands.get(i))
+            .ok_or_else(|| BridgeError::Failed(format!("Rust source not found: {brand_or_raw}")))?;
+
+        let prefs = self
+            .brand_prefs
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&brand.brand_id)
+            .cloned()
+            .unwrap_or_default();
+
+        Self::pick_variant(brand, lang, &prefs)
+    }
+
+    fn resolve_brand_and_config(&self, source_field: &str) -> Result<(BrandGroup, SourceConfig), BridgeError> {
+        let (brand_or_raw, lang) = parse_rust_source_id(source_field)
+            .ok_or_else(|| BridgeError::Failed(format!("not a rust source: {source_field}")))?;
+
+        let brand = {
+            let brands = self.brands.read().unwrap_or_else(|e| e.into_inner());
+            let idx = self.brand_index.read().unwrap_or_else(|e| e.into_inner());
+            idx.get(brand_or_raw)
+                .and_then(|&i| brands.get(i))
+                .cloned()
+                .ok_or_else(|| BridgeError::Failed(format!("Rust source not found: {brand_or_raw}")))?
+        };
+
+        let prefs = self
+            .brand_prefs
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&brand.brand_id)
+            .cloned()
+            .unwrap_or_default();
+
+        let cfg = Self::pick_variant(&brand, lang, &prefs)?;
         Ok((brand, cfg))
     }
 
@@ -522,7 +625,7 @@ impl RustSourceEngine {
             return Ok(json!(true));
         }
 
-        let (_brand, cfg) = self.resolve_brand_and_config(&source_field)?;
+        let cfg = self.resolve_config(&source_field)?;
         let reg = self
             .registry
             .read()
@@ -902,10 +1005,16 @@ async fn dispatch_op(
                     kuroha_sources::model::ImageFormat::Gif => "gif",
                     kuroha_sources::model::ImageFormat::Avif => "avif",
                 };
-                let _ = std::fs::create_dir_all(&tmp_dir);
                 let file_path = tmp_dir.join(format!("img-{}-{seq}.{ext}", std::process::id()));
-                std::fs::write(&file_path, &img.bytes)
-                    .map_err(|e| BridgeError::Failed(format!("write temp image failed: {e}")))?;
+                if let Err(err) = std::fs::write(&file_path, &img.bytes) {
+                    if err.kind() == std::io::ErrorKind::NotFound {
+                        let _ = std::fs::create_dir_all(&tmp_dir);
+                        std::fs::write(&file_path, &img.bytes)
+                            .map_err(|e| BridgeError::Failed(format!("write temp image failed: {e}")))?;
+                    } else {
+                        return Err(BridgeError::Failed(format!("write temp image failed: {err}")));
+                    }
+                }
                 Ok(Value::String(file_path.to_string_lossy().into_owned()))
             })()
             .await;

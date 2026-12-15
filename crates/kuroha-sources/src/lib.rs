@@ -238,6 +238,20 @@ impl SourceRegistry {
         })
     }
 
+    /// Build a verified registry while reusing an existing `HttpClient` (preserving warm
+    /// TLS/HTTP2 connection pools, cookies, clearances, and short-lived text cache).
+    pub fn from_signed_index_with_http(
+        signed: &SignedIndex,
+        public_key_b64: &str,
+        http: HttpClient,
+    ) -> Result<Self> {
+        let payload: IndexPayload = crypto::verify_and_decode_index(signed, public_key_b64)?;
+        Ok(Self {
+            sources: payload.sources,
+            http,
+        })
+    }
+
     pub fn from_configs_unverified(sources: Vec<SourceConfig>, timeout_secs: u64) -> Result<Self> {
         let http = HttpClient::new(timeout_secs)?;
         Ok(Self { sources, http })

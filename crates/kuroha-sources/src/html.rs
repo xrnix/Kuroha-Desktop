@@ -1,22 +1,42 @@
 use base64::{engine::general_purpose::STANDARD as B64, Engine as _};
+use regex::Regex;
 use scraper::{ElementRef, Html, Selector};
-use std::collections::HashSet;
-use std::sync::OnceLock;
+use std::collections::{HashMap, HashSet};
+use std::sync::{OnceLock, RwLock};
 use url::Url;
+
+static SELECTOR_CACHE: OnceLock<RwLock<HashMap<String, Option<Selector>>>> = OnceLock::new();
+
+fn cached_selector(css: &str) -> Option<Selector> {
+    let cache = SELECTOR_CACHE.get_or_init(|| RwLock::new(HashMap::with_capacity(128)));
+    if let Ok(guard) = cache.read() {
+        if let Some(found) = guard.get(css) {
+            return found.clone();
+        }
+    }
+    let parsed = Selector::parse(css).ok();
+    if let Ok(mut guard) = cache.write() {
+        if guard.len() >= 1024 {
+            guard.clear();
+        }
+        guard.insert(css.to_string(), parsed.clone());
+    }
+    parsed
+}
 
 pub fn parse_html(html: &str) -> Html {
     Html::parse_document(html)
 }
 
 pub fn select<'a>(doc: &'a Html, css: &str) -> Vec<ElementRef<'a>> {
-    let Ok(sel) = Selector::parse(css) else {
+    let Some(sel) = cached_selector(css) else {
         return Vec::new();
     };
     doc.select(&sel).collect()
 }
 
 pub fn select_in<'a>(el: ElementRef<'a>, css: &str) -> Vec<ElementRef<'a>> {
-    let Ok(sel) = Selector::parse(css) else {
+    let Some(sel) = cached_selector(css) else {
         return Vec::new();
     };
     el.select(&sel).collect()
@@ -96,7 +116,7 @@ pub fn is_badge_text(s: &str) -> bool {
 
 pub fn first_text(el: ElementRef<'_>, css: &str) -> Option<String> {
     for part in split_css_priority(css) {
-        let Ok(sel) = Selector::parse(part) else {
+        let Some(sel) = cached_selector(part) else {
             continue;
         };
         for matched in el.select(&sel) {
@@ -118,7 +138,7 @@ pub fn first_text(el: ElementRef<'_>, css: &str) -> Option<String> {
 
 pub fn doc_first_text(doc: &Html, css: &str) -> Option<String> {
     for part in split_css_priority(css) {
-        let Ok(sel) = Selector::parse(part) else {
+        let Some(sel) = cached_selector(part) else {
             continue;
         };
         for matched in doc.select(&sel) {
@@ -140,7 +160,7 @@ pub fn doc_first_text(doc: &Html, css: &str) -> Option<String> {
 
 pub fn first_attr(el: ElementRef<'_>, css: &str, attr: &str) -> Option<String> {
     for part in split_css_priority(css) {
-        let Ok(sel) = Selector::parse(part) else {
+        let Some(sel) = cached_selector(part) else {
             continue;
         };
         for matched in el.select(&sel) {
@@ -235,11 +255,15 @@ pub fn resolve_url(base: &str, href: &str) -> Option<String> {
 }
 
 pub fn extract_chapter_number(name: &str) -> Option<f32> {
-    let re = regex::Regex::new(r"(?i)(?:ch(?:apter)?\.?\s*|#)(\d+(?:\.\d+)?)").ok()?;
+    static CH_RE: OnceLock<Regex> = OnceLock::new();
+    static NUM_RE: OnceLock<Regex> = OnceLock::new();
+    let re = CH_RE.get_or_init(|| {
+        Regex::new(r"(?i)(?:ch(?:apter)?\.?\s*|#)(\d+(?:\.\d+)?)").expect("chapter regex")
+    });
     if let Some(cap) = re.captures(name) {
         return cap.get(1)?.as_str().parse::<f32>().ok();
     }
-    let num_re = regex::Regex::new(r"(\d+(?:\.\d+)?)").ok()?;
+    let num_re = NUM_RE.get_or_init(|| Regex::new(r"(\d+(?:\.\d+)?)").expect("num regex"));
     num_re
         .captures(name)
         .and_then(|c| c.get(1))

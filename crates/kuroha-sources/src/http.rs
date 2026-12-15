@@ -52,6 +52,8 @@ struct HostGate {
 
 static HOST_GATES: OnceLock<Mutex<HashMap<String, Arc<HostGate>>>> = OnceLock::new();
 
+const HOST_GATE_PERMITS: usize = 6;
+
 fn host_gate(url: &str) -> Arc<HostGate> {
     let key = Url::parse(url)
         .ok()
@@ -63,7 +65,7 @@ fn host_gate(url: &str) -> Arc<HostGate> {
         .entry(key)
         .or_insert_with(|| {
             Arc::new(HostGate {
-                sem: Arc::new(Semaphore::new(2)),
+                sem: Arc::new(Semaphore::new(HOST_GATE_PERMITS)),
                 reduced: AtomicBool::new(false),
             })
         })
@@ -75,7 +77,7 @@ impl HostGate {
     /// request. No host names are stored in the binary; this adapts per host.
     fn throttle(&self) {
         if !self.reduced.swap(true, Ordering::SeqCst) {
-            self.sem.forget_permits(1);
+            self.sem.forget_permits(HOST_GATE_PERMITS.saturating_sub(1));
         }
     }
 }
@@ -130,6 +132,8 @@ impl HttpClient {
             .cookie_store(true)
             .timeout(Duration::from_secs(timeout_secs))
             .connect_timeout(Duration::from_secs(10))
+            .pool_max_idle_per_host(12)
+            .pool_idle_timeout(Duration::from_secs(120))
             .redirect(wreq::redirect::Policy::limited(8))
             .build()
             .map_err(|e| SourceError::Config(format!("failed to build wreq client: {e}")))?;
@@ -156,6 +160,8 @@ impl HttpClient {
                 .cookie_store(false)
                 .timeout(Duration::from_secs(self.timeout_secs))
                 .connect_timeout(Duration::from_secs(10))
+                .pool_max_idle_per_host(12)
+                .pool_idle_timeout(Duration::from_secs(120))
                 .redirect(wreq::redirect::Policy::limited(8))
                 .build()
                 .unwrap_or_else(|_| self.client.clone())
@@ -170,6 +176,8 @@ impl HttpClient {
                 .tls_cert_verification(false)
                 .timeout(Duration::from_secs(self.timeout_secs))
                 .connect_timeout(Duration::from_secs(10))
+                .pool_max_idle_per_host(12)
+                .pool_idle_timeout(Duration::from_secs(120))
                 .redirect(wreq::redirect::Policy::limited(8))
                 .build()
                 .unwrap_or_else(|_| self.client.clone())
