@@ -56,6 +56,13 @@ impl ReadingFilter {
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
+enum MediaFilter {
+    All,
+    Manga,
+    Novels,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
 enum LibrarySort {
     RecentAdded,
     LastRead,
@@ -94,6 +101,8 @@ pub struct LibraryCollectionView {
     rename_cat_input: Entity<InputField>,
     active_tab: CategoryTab,
     tab_ctrl: SegmentControl,
+    media_filter: MediaFilter,
+    media_ctrl: SegmentControl,
     tracker_status: &'static str,
     reading_filter: ReadingFilter,
     selected_genres: BTreeSet<String>,
@@ -108,6 +117,8 @@ pub struct LibraryCollectionView {
     expanded_cat: Option<i64>,
     renaming_order: Option<i64>,
     assigning_target: Option<(String, String, String)>,
+    bulk_link_busy: bool,
+    bulk_link_status: String,
     _subs: Vec<Subscription>,
 }
 
@@ -152,6 +163,8 @@ impl LibraryCollectionView {
             rename_cat_input,
             active_tab: CategoryTab::All,
             tab_ctrl: SegmentControl::new(&["All"], 0),
+            media_filter: MediaFilter::All,
+            media_ctrl: SegmentControl::new(&["All", "Manga", "Novels"], 0),
             tracker_status: "All",
             reading_filter: ReadingFilter::Any,
             selected_genres: BTreeSet::new(),
@@ -166,8 +179,74 @@ impl LibraryCollectionView {
             expanded_cat: None,
             renaming_order: None,
             assigning_target: None,
+            bulk_link_busy: false,
+            bulk_link_status: String::new(),
             _subs: subs,
         }
+    }
+
+    fn run_bulk_tracker_link(&mut self, cx: &mut Context<Self>) {
+        if self.bulk_link_busy {
+            return;
+        }
+        let connected: Vec<(i64, crate::track::AuthToken)> = crate::track::ALL_SERVICES
+            .iter()
+            .filter_map(|&tid| self.store.read(cx).login(tid).cloned().map(|tok| (tid, tok)))
+            .collect();
+        let Some((tracker_id, token)) = connected.into_iter().next() else {
+            self.bulk_link_status = "Sign in to a tracker in Settings → Services first.".into();
+            cx.notify();
+            return;
+        };
+        let targets: Vec<(String, String, String)> = self
+            .store
+            .read(cx)
+            .library()
+            .into_iter()
+            .filter(|e| e.track_links.is_empty())
+            .map(|e| (e.source.clone(), e.url().to_string(), e.display_title()))
+            .take(25)
+            .collect();
+        if targets.is_empty() {
+            self.bulk_link_status = "All pinned library titles are already tracked.".into();
+            cx.notify();
+            return;
+        }
+        let total = targets.len();
+        self.bulk_link_busy = true;
+        self.bulk_link_status = format!("Linking 0 / {total}…");
+        cx.notify();
+
+        cx.spawn(async move |this, cx| {
+            let linked = cx
+                .background_executor()
+                .spawn(async move {
+                    let mut results: Vec<((String, String), crate::store::TrackerLink)> = Vec::new();
+                    for (src, url, title) in targets {
+                        if let Ok(hits) = crate::track::search(tracker_id, &token, &title)
+                            && let Some(first) = hits.first()
+                            && let Ok(link) = crate::track::bind(tracker_id, &token, first, 0.0)
+                        {
+                            results.push(((src, url), link));
+                        }
+                    }
+                    results
+                })
+                .await;
+
+            let _ = this.update(cx, |view, cx| {
+                let count = linked.len();
+                view.store.update(cx, |s, cx| {
+                    for (key, link) in linked {
+                        s.upsert_track(&key, link, cx);
+                    }
+                });
+                view.bulk_link_busy = false;
+                view.bulk_link_status = format!("Auto-linked {count} of {total} titles.");
+                cx.notify();
+            });
+        })
+        .detach();
     }
 
     fn active_filter_count(&self) -> usize {
@@ -375,7 +454,7 @@ impl LibraryCollectionView {
                 .occlude()
                 .absolute()
                 .inset_0()
-                .bg(crate::rgba((CLR_BG << 8) | 0xA8))
+                .bg(crate::rgba((CLR_BG << 8) | 0xB4))
                 .flex()
                 .items_center()
                 .justify_center()
@@ -396,6 +475,7 @@ impl LibraryCollectionView {
                         .bg(crate::rgb(CLR_SURFACE))
                         .border_1()
                         .border_color(crate::rgb(CLR_LINE))
+                        .shadow(crate::shadow_floating())
                         .flex()
                         .flex_col()
                         .gap(u(14.0))
@@ -410,13 +490,26 @@ impl LibraryCollectionView {
                                 .justify_between()
                                 .child(
                                     div()
-                                        .text_size(u(16.0))
-                                        .font_weight(FontWeight::SEMIBOLD)
-                                        .text_color(crate::rgb(CLR_TEXT))
-                                        .child("Filter & Sort Library"),
+                                        .flex()
+                                        .flex_col()
+                                        .gap(u(2.0))
+                                        .child(
+                                            div()
+                                                .font_family(crate::fonts::mono())
+                                                .text_size(u(10.0))
+                                                .text_color(crate::rgb(CLR_MUTED))
+                                                .child("LIBRARY"),
+                                        )
+                                        .child(
+                                            div()
+                                                .text_size(u(16.5))
+                                                .font_weight(FontWeight::SEMIBOLD)
+                                                .text_color(crate::rgb(CLR_TEXT))
+                                                .child("Filter & Sort Library"),
+                                        ),
                                 )
                                 .child(
-                                    chip_button("lib-flt-close", "Close", false).on_click(
+                                    chip_button("lib-flt-close", "Done", true).on_click(
                                         cx.listener(|this, _, _, cx| {
                                             this.filters_open = false;
                                             cx.notify();
@@ -438,13 +531,15 @@ impl LibraryCollectionView {
                                         .p(u(14.0))
                                         .rounded(u(R_MD))
                                         .bg(crate::rgb(CLR_BG))
+                                        .border_1()
+                                        .border_color(crate::rgb(CLR_RULE))
                                         .flex()
                                         .flex_col()
                                         .gap(u(8.0))
                                         .child(
                                             div()
                                                 .font_family(crate::fonts::mono())
-                                                .text_size(u(10.5))
+                                                .text_size(u(10.0))
                                                 .text_color(crate::rgb(CLR_MUTED))
                                                 .child("SORT BY"),
                                         )
@@ -467,13 +562,15 @@ impl LibraryCollectionView {
                                         .p(u(14.0))
                                         .rounded(u(R_MD))
                                         .bg(crate::rgb(CLR_BG))
+                                        .border_1()
+                                        .border_color(crate::rgb(CLR_RULE))
                                         .flex()
                                         .flex_col()
                                         .gap(u(8.0))
                                         .child(
                                             div()
                                                 .font_family(crate::fonts::mono())
-                                                .text_size(u(10.5))
+                                                .text_size(u(10.0))
                                                 .text_color(crate::rgb(CLR_MUTED))
                                                 .child("READING STATE"),
                                         )
@@ -1050,7 +1147,7 @@ impl LibraryCollectionView {
                 .occlude()
                 .absolute()
                 .inset_0()
-                .bg(crate::rgba((CLR_BG << 8) | 0xA8))
+                .bg(crate::rgba((CLR_BG << 8) | 0xB4))
                 .flex()
                 .items_center()
                 .justify_center()
@@ -1063,20 +1160,21 @@ impl LibraryCollectionView {
                     div()
                         .id("lib-assign-card")
                         .occlude()
-                        .w(u(460.0))
+                        .w(u(480.0))
                         .max_w_full()
                         .p(u(22.0))
                         .rounded(u(R_LG))
                         .bg(crate::rgb(CLR_SURFACE))
                         .border_1()
                         .border_color(crate::rgb(CLR_LINE))
+                        .shadow(crate::shadow_floating())
                         .flex()
                         .flex_col()
                         .gap(u(14.0))
                         .on_click(cx.listener(|_, _, _, cx| cx.stop_propagation()))
                         .child(
                             div()
-                                .pb(u(10.0))
+                                .pb(u(12.0))
                                 .border_b_1()
                                 .border_color(crate::rgb(CLR_RULE))
                                 .flex()
@@ -1092,13 +1190,13 @@ impl LibraryCollectionView {
                                         .child(
                                             div()
                                                 .font_family(crate::fonts::mono())
-                                                .text_size(u(10.5))
-                                                .text_color(crate::rgb(CLR_ACCENT_FG))
+                                                .text_size(u(10.0))
+                                                .text_color(crate::rgb(CLR_MUTED))
                                                 .child("ASSIGN CATEGORIES"),
                                         )
                                         .child(
                                             div()
-                                                .text_size(u(14.5))
+                                                .text_size(u(16.5))
                                                 .font_weight(FontWeight::SEMIBOLD)
                                                 .text_color(crate::rgb(CLR_TEXT))
                                                 .truncate()
@@ -1159,13 +1257,19 @@ impl LibraryCollectionView {
             None
         };
 
+        let is_novel = entry.is_novel();
         let src = self
             .registry
             .read(cx)
             .resolve_source_or_stub(&entry.source, &entry.origin_label);
+        let cover_src = if is_novel {
+            Some(CoverSource::RemoteCover)
+        } else {
+            Some(CoverSource::Cover(src.clone()))
+        };
         let image = self.covers.get(
             &self.cache,
-            Some(CoverSource::Cover(src.clone())),
+            cover_src,
             thumb.as_deref(),
             |view: &mut LibraryCollectionView| &mut view.covers,
             cx,
@@ -1181,10 +1285,8 @@ impl LibraryCollectionView {
             .relative()
             .w(u(card_w))
             .h(u(card_h))
-            .rounded(u(R_MD))
-            .overflow_hidden()
-            .border_1()
-            .border_color(crate::rgb(CLR_LINE))
+            .rounded(u(10.0))
+            .group_hover("lib-tile", |s| s.shadow(crate::shadow_card_hover()))
             .child(cover(image, &title, card_w, card_h, 0))
             .when(show_unread_badge && unread > 0, |d| {
                 d.child(
@@ -1196,6 +1298,7 @@ impl LibraryCollectionView {
                         .py(u(2.0))
                         .rounded(u(R_XS))
                         .bg(crate::rgb(CLR_ACCENT))
+                        .shadow(crate::shadow_card())
                         .font_family(crate::fonts::mono())
                         .text_size(u(10.5))
                         .font_weight(FontWeight::BOLD)
@@ -1203,7 +1306,26 @@ impl LibraryCollectionView {
                         .child(format!("{unread}")),
                 )
             })
-            .when(downloaded, |d| {
+            .when(is_novel, |d| {
+                d.child(
+                    div()
+                        .absolute()
+                        .bottom(u(8.0))
+                        .left(u(8.0))
+                        .px(u(6.0))
+                        .py(u(2.0))
+                        .rounded(u(R_XS))
+                        .bg(crate::rgba((CLR_BG << 8) | 0xE6))
+                        .border_1()
+                        .border_color(crate::rgb(CLR_ACCENT))
+                        .font_family(crate::fonts::mono())
+                        .text_size(u(9.5))
+                        .font_weight(FontWeight::BOLD)
+                        .text_color(crate::rgb(CLR_ACCENT_FG))
+                        .child("NOVEL"),
+                )
+            })
+            .when(!is_novel && downloaded, |d| {
                 d.child(
                     div()
                         .absolute()
@@ -1305,6 +1427,7 @@ impl LibraryCollectionView {
                             .font_weight(FontWeight::MEDIUM)
                             .line_clamp(2)
                             .text_color(crate::rgb(CLR_TEXT))
+                            .group_hover("lib-tile", |s| s.text_color(crate::rgb(CLR_ACCENT_FG)))
                             .child(title),
                     )
                     .child(
@@ -1419,6 +1542,11 @@ impl Render for LibraryCollectionView {
         };
         filtered = filtered
             .into_iter()
+            .filter(|e| match self.media_filter {
+                MediaFilter::All => true,
+                MediaFilter::Manga => !e.is_novel(),
+                MediaFilter::Novels => e.is_novel(),
+            })
             .filter(|e| {
                 if self.active_tab == CategoryTab::Tracking && self.tracker_status != "All" {
                     Self::tracker_labels(e).contains(&self.tracker_status)
@@ -1529,6 +1657,13 @@ impl Render for LibraryCollectionView {
         self.tab_ctrl.set(&label_refs, active_ix);
         let tab_targets: Vec<CategoryTab> = tab_specs.iter().map(|(t, _)| *t).collect();
 
+        let media_ix = match self.media_filter {
+            MediaFilter::All => 0,
+            MediaFilter::Manga => 1,
+            MediaFilter::Novels => 2,
+        };
+        self.media_ctrl.pick(media_ix);
+
         let category_bar = div()
             .id("library-cat-scroll")
             .w_full()
@@ -1537,6 +1672,8 @@ impl Render for LibraryCollectionView {
             .overflow_x_scroll()
             .flex()
             .items_center()
+            .justify_between()
+            .gap(u(12.0))
             .child(self.tab_ctrl.render(
                 "library-cat-pill",
                 cx.listener(move |this, &ix, _, cx| {
@@ -1545,6 +1682,18 @@ impl Render for LibraryCollectionView {
                         this.tab_ctrl.pick(ix);
                         cx.notify();
                     }
+                }),
+            ))
+            .child(self.media_ctrl.render(
+                "library-media-pill",
+                cx.listener(|this, &ix, _, cx| {
+                    this.media_filter = match ix {
+                        1 => MediaFilter::Manga,
+                        2 => MediaFilter::Novels,
+                        _ => MediaFilter::All,
+                    };
+                    this.media_ctrl.pick(ix);
+                    cx.notify();
                 }),
             ));
 
@@ -1609,6 +1758,36 @@ impl Render for LibraryCollectionView {
                             cx.notify();
                         }))
                 }))
+                .child(div().flex_1())
+                .when(!self.bulk_link_status.is_empty(), |d| {
+                    d.child(
+                        div()
+                            .font_family(crate::fonts::mono())
+                            .text_size(u(11.0))
+                            .text_color(crate::rgb(CLR_MUTED))
+                            .child(self.bulk_link_status.clone()),
+                    )
+                })
+                .child(
+                    div()
+                        .id("bulk-link-lib-btn")
+                        .px(u(10.0))
+                        .py(u(4.0))
+                        .rounded(u(R_SM))
+                        .border_1()
+                        .border_color(crate::rgb(CLR_LINE))
+                        .bg(crate::rgb(CLR_SURFACE))
+                        .text_size(u(11.5))
+                        .text_color(crate::rgb(CLR_TEXT))
+                        .cursor_pointer()
+                        .hover(|s| s.bg(crate::rgb(CLR_HOVER)))
+                        .on_click(cx.listener(|this, _, _, cx| this.run_bulk_tracker_link(cx)))
+                        .child(if self.bulk_link_busy {
+                            "Linking…"
+                        } else {
+                            "Bulk Link Library"
+                        }),
+                )
         });
 
         let filters_modal = self.render_filters_modal(&genre_counts, cx);

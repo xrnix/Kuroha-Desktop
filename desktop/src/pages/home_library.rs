@@ -7,7 +7,7 @@ use crate::registry::ExtensionRegistry;
 use crate::store::{ContentArea, LibraryEntry, LibraryStore, ago, epoch_ms};
 use crate::{CLR_ACCENT, CLR_BG, CLR_FAINT, CLR_LINE, CLR_MUTED, CLR_RULE, CLR_SURFACE, CLR_TEXT, R_MD, R_XS, SourceHandle, pill, u};
 use gpui::{
-    AnyElement, Context, Entity, EventEmitter, FontWeight,
+    AnimationExt, AnyElement, Context, Entity, EventEmitter, FontWeight,
     InteractiveElement, IntoElement, ListAlignment, ListState, ParentElement, PathBuilder,
     Render, RenderImage, StatefulInteractiveElement, Styled, Subscription,
     Window, canvas, div, list, point, prelude::FluentBuilder, px, relative,
@@ -307,11 +307,17 @@ impl LibraryView {
 
     fn resolve_cover(&mut self, pool_ix: usize, cx: &mut Context<Self>) -> Option<Arc<RenderImage>> {
         let series = &self.series_pool[pool_ix];
+        let is_novel = series.is_novel();
         let source = self.registry.read(cx).source(&series.source);
         let thumb = series.manga["thumbnailUrl"].as_str().map(str::to_string);
+        let cover_src = if is_novel {
+            Some(CoverSource::RemoteCover)
+        } else {
+            source.map(CoverSource::Cover)
+        };
         self.covers.get(
             &self.cache,
-            source.map(CoverSource::Cover),
+            cover_src,
             thumb.as_deref(),
             |view: &mut LibraryView| &mut view.covers,
             cx,
@@ -934,6 +940,8 @@ impl LibraryView {
                                 .when(!wide, |q| q.w_full())
                                 .p(u(16.0))
                                 .rounded(u(crate::R_LG))
+                                .border_1()
+                                .border_color(crate::rgb(CLR_RULE))
                                 .bg(crate::rgb(CLR_SURFACE))
                                 .flex()
                                 .flex_col()
@@ -941,7 +949,10 @@ impl LibraryView {
                                 .child(
                                     div()
                                         .px(u(6.0))
-                                        .pb(u(4.0))
+                                        .pb(u(6.0))
+                                        .mb(u(2.0))
+                                        .border_b_1()
+                                        .border_color(crate::rgb(CLR_RULE))
                                         .font_family(crate::fonts::mono())
                                         .text_size(u(10.5))
                                         .font_weight(FontWeight::MEDIUM)
@@ -983,20 +994,22 @@ impl LibraryView {
             .id(("desk-hero", pool_ix))
             .w_full()
             .h_full()
-            .p(u(22.0))
+            .p(u(24.0))
             .rounded(u(crate::R_LG))
-            .bg(crate::rgb(CLR_SURFACE))
+            .border_1()
+            .border_color(crate::rgb(CLR_RULE))
+            .bg(crate::surface_sheen())
+            .shadow(crate::shadow_card())
             .flex()
             .items_center()
-            .gap(u(24.0))
+            .gap(u(26.0))
             .child(
                 div()
                     .id(("desk-hero-cover", pool_ix))
                     .flex_none()
-                    .rounded(u(R_MD))
-                    .overflow_hidden()
-                    .border_1()
-                    .border_color(crate::rgb(CLR_LINE))
+                    .rounded(u(10.0))
+                    .shadow(crate::shadow_floating())
+                    .hover(|s| s.shadow(crate::shadow_card_hover()))
                     .cursor_pointer()
                     .child(cover(image, &title, 140.0, 204.0, 0))
                     .on_click(cx.listener(move |view, _, _, cx| {
@@ -1018,12 +1031,7 @@ impl LibraryView {
                             .gap(u(8.0))
                             .font_family(crate::fonts::mono())
                             .text_size(u(11.0))
-                            .child(
-                                div()
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .text_color(crate::rgb(crate::CLR_ACCENT_FG))
-                                    .child("CONTINUE READING"),
-                            )
+                            .child(crate::eyebrow_pill("CONTINUE READING"))
                             .child(div().text_color(crate::rgb(CLR_FAINT)).child("·"))
                             .child(div().text_color(crate::rgb(CLR_MUTED)).child(origin))
                             .child(div().text_color(crate::rgb(CLR_FAINT)).child("·"))
@@ -1068,14 +1076,16 @@ impl LibraryView {
                                     .flex_1()
                                     .max_w(u(280.0))
                                     .h(u(4.0))
-                                    .rounded(u(2.0))
+                                    .rounded_full()
                                     .bg(crate::rgb(CLR_BG))
+                                    .overflow_hidden()
                                     .child(
                                         div()
                                             .h_full()
-                                            .rounded(u(2.0))
+                                            .rounded_full()
                                             .w(relative(ratio))
-                                            .bg(crate::rgb(CLR_ACCENT)),
+                                            .bg(crate::rgb(CLR_ACCENT))
+                                            .shadow(crate::shadow_accent_dot()),
                                     ),
                             )
                             .child(
@@ -1118,6 +1128,11 @@ impl LibraryView {
                                 )),
                             ),
                     ),
+            )
+            .with_animation(
+                ("desk-hero-in", pool_ix),
+                crate::reveal_anim(),
+                |d, t| d.mt(u(6.0 * (1.0 - t))).opacity(0.35 + 0.65 * t),
             )
             .into_any_element()
     }
@@ -1444,10 +1459,16 @@ impl LibraryView {
                 rec.series.manga.clone(),
             )
         };
+        let is_novel = source_id.starts_with(crate::store::NOVEL_SOURCE_PREFIX);
         let source = self.registry.read(cx).source(&source_id);
+        let cover_src = if is_novel {
+            Some(CoverSource::RemoteCover)
+        } else {
+            source.map(CoverSource::Cover)
+        };
         let image = self.covers.get(
             &self.cache,
-            source.map(CoverSource::Cover),
+            cover_src,
             thumb.as_deref(),
             |view: &mut LibraryView| &mut view.covers,
             cx,
@@ -1459,8 +1480,8 @@ impl LibraryView {
 
         let poster = div()
             .relative()
-            .rounded(u(crate::R_LG))
-            .overflow_hidden()
+            .rounded(u(10.0))
+            .group_hover("hist-tile", |s| s.shadow(crate::shadow_card_hover()))
             .child(cover(image, &title, tile_w, tile_h, 0))
             .when(downloaded, |d| {
                 d.child(

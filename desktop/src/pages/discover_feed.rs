@@ -86,6 +86,7 @@ enum ExploreTab {
     Discover,
     TopCharts,
     Updated,
+    ForYou,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -243,6 +244,7 @@ pub struct DiscoverView {
     discover_items: Vec<CatalogItem>,
     chart_items: Vec<CatalogItem>,
     updated_items: Vec<CatalogItem>,
+    for_you_items: Vec<CatalogItem>,
     provider_label: &'static str,
     error_note: Option<String>,
     busy: bool,
@@ -279,7 +281,7 @@ impl DiscoverView {
             covers: CoverStore::default(),
             search,
             tab: ExploreTab::Discover,
-            tab_ctrl: SegmentControl::new(&["Discover", "Top Charts", "Recently Updated"], 0),
+            tab_ctrl: SegmentControl::new(&["Discover", "Top Charts", "Recently Updated", "For You"], 0),
             filters_open: false,
             selected_genres: BTreeSet::new(),
             selected_tags: BTreeSet::new(),
@@ -290,6 +292,7 @@ impl DiscoverView {
             discover_items: Vec::new(),
             chart_items: Vec::new(),
             updated_items: Vec::new(),
+            for_you_items: Vec::new(),
             provider_label: "AniList",
             error_note: None,
             busy: false,
@@ -308,14 +311,49 @@ impl DiscoverView {
             ExploreTab::Discover => 25,  // 1 hero + 24 (4 full 6-col rows)
             ExploreTab::TopCharts => 27, // 3 podium + 24 (4 full 6-col rows)
             ExploreTab::Updated => 24,   // 4 full 6-col rows
+            ExploreTab::ForYou => 30,
+        }
+    }
+
+    fn top_library_genres(&self, cx: &Context<Self>) -> Vec<String> {
+        let mut counts: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
+        for entry in self.store.read(cx).library() {
+            if let Some(arr) = entry.manga.get("genre").and_then(|v| v.as_array()) {
+                for g in arr.iter().filter_map(|v| v.as_str()) {
+                    let t = g.trim();
+                    if !t.is_empty() {
+                        *counts.entry(t.to_string()).or_insert(0) += 1;
+                    }
+                }
+            } else if let Some(s) = entry.manga.get("genre").and_then(|v| v.as_str()) {
+                for part in s.split(',') {
+                    let t = part.trim();
+                    if !t.is_empty() {
+                        *counts.entry(t.to_string()).or_insert(0) += 1;
+                    }
+                }
+            }
+        }
+        let mut pairs: Vec<(String, usize)> = counts.into_iter().collect();
+        pairs.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+        let top: Vec<String> = pairs.into_iter().take(2).map(|(g, _)| g).collect();
+        if top.is_empty() {
+            vec!["Action".into(), "Fantasy".into()]
+        } else {
+            top
         }
     }
 
     fn build_query(&self, tab: ExploreTab, cx: &Context<Self>) -> FetchQuery {
+        let genres = if tab == ExploreTab::ForYou && self.selected_genres.is_empty() {
+            self.top_library_genres(cx)
+        } else {
+            self.selected_genres.iter().cloned().collect()
+        };
         FetchQuery {
             per_page: Self::per_page_for_tab(tab),
             sort: self.effective_sort_for_tab(tab),
-            genres: self.selected_genres.iter().cloned().collect(),
+            genres,
             tags: self.selected_tags.iter().cloned().collect(),
             origin: self.origin,
             status: self.status,
@@ -331,7 +369,7 @@ impl DiscoverView {
                 match tab {
                     ExploreTab::TopCharts => self.chart_items = cached.items,
                     ExploreTab::Updated => self.updated_items = cached.items,
-                    ExploreTab::Discover => {}
+                    ExploreTab::Discover | ExploreTab::ForYou => {}
                 }
                 if fresh {
                     continue;
@@ -384,7 +422,7 @@ impl DiscoverView {
 
     fn effective_sort_for_tab(&self, tab: ExploreTab) -> SortMode {
         match tab {
-            ExploreTab::TopCharts => SortMode::TopRated,
+            ExploreTab::TopCharts | ExploreTab::ForYou => SortMode::TopRated,
             ExploreTab::Updated => SortMode::Updated,
             ExploreTab::Discover => self.sort,
         }
@@ -404,6 +442,7 @@ impl DiscoverView {
                 ExploreTab::Discover => self.discover_items = cached.items,
                 ExploreTab::TopCharts => self.chart_items = cached.items,
                 ExploreTab::Updated => self.updated_items = cached.items,
+                ExploreTab::ForYou => self.for_you_items = cached.items,
             }
             if fresh && !force_refresh {
                 self.busy = false;
@@ -439,6 +478,9 @@ impl DiscoverView {
                     }
                     ExploreTab::Updated => {
                         view.updated_items = outcome.items;
+                    }
+                    ExploreTab::ForYou => {
+                        view.for_you_items = outcome.items;
                     }
                 }
                 cx.notify();
@@ -527,20 +569,22 @@ impl DiscoverView {
         div()
             .id("explore-hero")
             .w_full()
-            .p(u(22.0))
+            .p(u(24.0))
             .rounded(u(R_LG))
-            .bg(crate::rgb(CLR_SURFACE))
+            .border_1()
+            .border_color(crate::rgb(CLR_RULE))
+            .bg(crate::surface_sheen())
+            .shadow(crate::shadow_card())
             .flex()
             .items_center()
-            .gap(u(24.0))
+            .gap(u(26.0))
             .child(
                 div()
                     .id("explore-hero-cover")
                     .flex_none()
-                    .rounded(u(R_MD))
-                    .overflow_hidden()
-                    .border_1()
-                    .border_color(crate::rgb(CLR_LINE))
+                    .rounded(u(10.0))
+                    .shadow(crate::shadow_floating())
+                    .hover(|s| s.shadow(crate::shadow_card_hover()))
                     .cursor_pointer()
                     .child(cover(image, &item.title, 138.0, 202.0, 0))
                     .on_click(cx.listener({
@@ -557,10 +601,21 @@ impl DiscoverView {
                     .gap(u(9.0))
                     .child(
                         div()
-                            .font_family(crate::fonts::mono())
-                            .text_size(u(11.0))
-                            .text_color(crate::rgb(CLR_ACCENT_FG))
-                            .child(meta_line.to_uppercase()),
+                            .flex()
+                            .flex_wrap()
+                            .items_center()
+                            .gap(u(8.0))
+                            .child(crate::eyebrow_pill("FEATURED"))
+                            .when(!meta_line.is_empty(), |d| {
+                                d.child(div().text_color(crate::rgb(CLR_FAINT)).child("·"))
+                                    .child(
+                                        div()
+                                            .font_family(crate::fonts::mono())
+                                            .text_size(u(11.0))
+                                            .text_color(crate::rgb(CLR_MUTED))
+                                            .child(meta_line.to_uppercase()),
+                                    )
+                            }),
                     )
                     .child(
                         div()
@@ -595,6 +650,8 @@ impl DiscoverView {
                                         .py(u(3.0))
                                         .rounded(u(R_XS))
                                         .bg(crate::rgb(CLR_BG))
+                                        .border_1()
+                                        .border_color(crate::rgb(CLR_RULE))
                                         .font_family(crate::fonts::mono())
                                         .text_size(u(10.5))
                                         .text_color(crate::rgb(CLR_MUTED))
@@ -724,10 +781,8 @@ impl DiscoverView {
             .relative()
             .w(u(card_w))
             .h(u(card_h))
-            .rounded(u(R_MD))
-            .overflow_hidden()
-            .border_1()
-            .border_color(crate::rgb(CLR_LINE))
+            .rounded(u(10.0))
+            .group_hover("exp-card", |s| s.shadow(crate::shadow_card_hover()))
             .child(cover(image, &item.title, card_w, card_h, 0))
             .when_some(rank, |d, r| {
                 d.child(
@@ -749,6 +804,7 @@ impl DiscoverView {
 
         div()
             .id((ns, idx))
+            .group("exp-card")
             .w(u(card_w))
             .flex_none()
             .flex()
@@ -769,6 +825,7 @@ impl DiscoverView {
                             .line_height(relative(1.28))
                             .line_clamp(2)
                             .text_color(crate::rgb(CLR_TEXT))
+                            .group_hover("exp-card", |s| s.text_color(crate::rgb(CLR_ACCENT_FG)))
                             .child(item.title.clone()),
                     )
                     .child(
@@ -812,13 +869,15 @@ impl DiscoverView {
                 .p(u(14.0))
                 .rounded(u(R_MD))
                 .bg(crate::rgb(CLR_BG))
+                .border_1()
+                .border_color(crate::rgb(CLR_RULE))
                 .flex()
                 .flex_col()
                 .gap(u(10.0))
                 .child(
                     div()
                         .font_family(crate::fonts::mono())
-                        .text_size(u(10.5))
+                        .text_size(u(10.0))
                         .font_weight(FontWeight::SEMIBOLD)
                         .text_color(crate::rgb(CLR_MUTED))
                         .child(title),
@@ -930,7 +989,7 @@ impl DiscoverView {
                 .occlude()
                 .absolute()
                 .inset_0()
-                .bg(crate::rgba((CLR_BG << 8) | 0xA8))
+                .bg(crate::rgba((CLR_BG << 8) | 0xB4))
                 .flex()
                 .items_center()
                 .justify_center()
@@ -951,6 +1010,7 @@ impl DiscoverView {
                         .bg(crate::rgb(CLR_SURFACE))
                         .border_1()
                         .border_color(crate::rgb(CLR_LINE))
+                        .shadow(crate::shadow_floating())
                         .flex()
                         .flex_col()
                         .gap(u(14.0))
@@ -970,7 +1030,14 @@ impl DiscoverView {
                                         .gap(u(2.0))
                                         .child(
                                             div()
-                                                .text_size(u(16.0))
+                                                .font_family(crate::fonts::mono())
+                                                .text_size(u(10.0))
+                                                .text_color(crate::rgb(CLR_MUTED))
+                                                .child("EXPLORE"),
+                                        )
+                                        .child(
+                                            div()
+                                                .text_size(u(16.5))
                                                 .font_weight(FontWeight::SEMIBOLD)
                                                 .text_color(crate::rgb(CLR_TEXT))
                                                 .child("Explore Filters"),
@@ -984,7 +1051,7 @@ impl DiscoverView {
                                         ),
                                 )
                                 .child(
-                                    chip_button("exp-flt-close", "Close", false).on_click(
+                                    chip_button("exp-flt-close", "Done", true).on_click(
                                         cx.listener(|this, _, _, cx| {
                                             this.filters_open = false;
                                             cx.notify();
@@ -1094,6 +1161,20 @@ impl Render for DiscoverView {
             ExploreTab::Discover => self.discover_items.clone(),
             ExploreTab::TopCharts => self.chart_items.clone(),
             ExploreTab::Updated => self.updated_items.clone(),
+            ExploreTab::ForYou => {
+                let owned: std::collections::HashSet<String> = self
+                    .store
+                    .read(cx)
+                    .library()
+                    .into_iter()
+                    .map(|e| e.display_title().trim().to_lowercase())
+                    .collect();
+                self.for_you_items
+                    .iter()
+                    .filter(|item| !owned.contains(&item.title.trim().to_lowercase()))
+                    .cloned()
+                    .collect()
+            }
         };
 
         let filter_count = self.active_filter_count();
@@ -1152,6 +1233,7 @@ impl Render for DiscoverView {
             ExploreTab::Discover => 0,
             ExploreTab::TopCharts => 1,
             ExploreTab::Updated => 2,
+            ExploreTab::ForYou => 3,
         };
         self.tab_ctrl.pick(active_tab_ix);
 
@@ -1169,6 +1251,7 @@ impl Render for DiscoverView {
                     let target = match ix {
                         1 => ExploreTab::TopCharts,
                         2 => ExploreTab::Updated,
+                        3 => ExploreTab::ForYou,
                         _ => ExploreTab::Discover,
                     };
                     this.tab = target;
@@ -1177,6 +1260,7 @@ impl Render for DiscoverView {
                         ExploreTab::Discover => this.discover_items.is_empty(),
                         ExploreTab::TopCharts => this.chart_items.is_empty(),
                         ExploreTab::Updated => this.updated_items.is_empty(),
+                        ExploreTab::ForYou => this.for_you_items.is_empty(),
                     };
                     if empty {
                         this.fetch_active_tab(false, cx);
@@ -1349,10 +1433,16 @@ impl Render for DiscoverView {
                         .into_any_element()
                 }
             }
-            ExploreTab::Updated => {
+            ExploreTab::Updated | ExploreTab::ForYou => {
                 if active_items.is_empty() {
                     let msg = if self.busy {
-                        "Loading recently updated manga…"
+                        if self.tab == ExploreTab::ForYou {
+                            "Loading personalized recommendations…"
+                        } else {
+                            "Loading recently updated manga…"
+                        }
+                    } else if self.tab == ExploreTab::ForYou {
+                        "No new recommendations matched your library genres."
                     } else {
                         "No recently updated titles matched your current filters."
                     };

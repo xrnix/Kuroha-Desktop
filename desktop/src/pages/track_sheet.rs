@@ -492,10 +492,10 @@ impl Render for TrackerPanel {
             }))
             .absolute()
             .inset_0()
-            .bg(crate::rgb(CLR_SURFACE))
+            .bg(crate::surface_elevated())
             .border_l_1()
             .border_color(crate::rgb(CLR_LINE))
-            .shadow_lg()
+            .shadow(crate::shadow_floating())
             .flex()
             .flex_col()
             .child(

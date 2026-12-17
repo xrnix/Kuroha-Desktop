@@ -43,6 +43,10 @@ const DDL_SCRIPT: &str = concat!(
     "  media_id INTEGER NOT NULL, url CLR_TEXT NOT NULL, title CLR_TEXT NOT NULL, last_read REAL NOT NULL, total INTEGER NOT NULL, score REAL NOT NULL, status INTEGER NOT NULL,\n",
     "  started INTEGER NOT NULL, finished INTEGER NOT NULL, private INTEGER NOT NULL, PRIMARY KEY (key, kind, pos)\n",
     ") WITHOUT ROWID;\n",
+    "CREATE TABLE IF NOT EXISTS entry_overrides (\n",
+    "  key CLR_TEXT PRIMARY KEY REFERENCES library_entries(key) ON DELETE CASCADE,\n",
+    "  title CLR_TEXT, cover CLR_TEXT, author CLR_TEXT, description CLR_TEXT, content_rating CLR_TEXT\n",
+    ");\n",
 );
 
 struct CachedSeriesRow {
@@ -164,6 +168,14 @@ fn snapshot_settings(doc: &Data) -> SettingsSnapshot {
         ("download_dir", Sql::Text(p.download_dir.clone())),
         ("download_format", Sql::Text(format_tag(p.download_format).into())),
         ("ui_scale", doc.ui_scale.map_or(Sql::Null, |z| Sql::Real(z as f64))),
+        ("color_scheme", Sql::Text(p.color_scheme.clone())),
+        ("reader_color_filter", Sql::Text(p.reader_color_filter.clone())),
+        ("app_lock_pin_hash", Sql::Text(p.app_lock_pin_hash.clone())),
+        ("novel_font_family", Sql::Text(p.novel_font_family.clone())),
+        ("novel_font_size", Sql::Integer(p.novel_font_size as i64)),
+        ("novel_line_height", Sql::Integer(p.novel_line_height as i64)),
+        ("novel_theme", Sql::Text(p.novel_theme.clone())),
+        ("novel_bionic", Sql::Integer(if p.novel_bionic { 1 } else { 0 })),
         ("solver_url", Sql::Text(doc.active_solver_url.clone())),
         ("page_cache_mb", opt_u32(doc.page_cache_limit_mb)),
         ("sync.host", Sql::Text(sy.host.clone())),
@@ -205,6 +217,7 @@ fn snapshot_settings(doc: &Data) -> SettingsSnapshot {
         "hide_page_number" => p.hide_page_number,
         "invert_nav_keys" => p.invert_nav_keys,
         "hide_progress_badges" => p.hide_progress_badges,
+        "light_theme" => p.light_theme,
         "auto_clear_read_downloads" => p.auto_clear_read_downloads,
         "discord_rpc" => p.discord_rpc,
         "discord_allow_nsfw" => p.discord_allow_nsfw,
@@ -294,6 +307,14 @@ fn hydrate_settings(
 
     let p = &mut doc.prefs;
     p.source_engine = super::SourceEngineMode::from_str(&get_str("source_engine", p.source_engine.as_str()));
+    p.color_scheme = get_str("color_scheme", "basalt");
+    p.reader_color_filter = get_str("reader_color_filter", "none");
+    p.app_lock_pin_hash = get_str("app_lock_pin_hash", "");
+    p.novel_font_family = get_str("novel_font_family", "serif");
+    p.novel_font_size = get_i64("novel_font_size", 18).clamp(12, 32) as u8;
+    p.novel_line_height = get_i64("novel_line_height", 165).clamp(120, 220) as u8;
+    p.novel_theme = get_str("novel_theme", "app");
+    p.novel_bionic = get_i64("novel_bionic", 0) != 0;
     p.rust_sources_url = get_str("rust_sources_url", &p.rust_sources_url);
     p.host_heap_mb = get_opt_u32("host_heap_mb", p.host_heap_mb);
     p.preload_pages = match scalars.get("preload_pages") {
@@ -345,6 +366,7 @@ fn hydrate_settings(
         "hide_page_number" => p.hide_page_number,
         "invert_nav_keys" => p.invert_nav_keys,
         "hide_progress_badges" => p.hide_progress_badges,
+        "light_theme" => p.light_theme,
         "auto_clear_read_downloads" => p.auto_clear_read_downloads,
         "discord_rpc" => p.discord_rpc,
         "discord_allow_nsfw" => p.discord_allow_nsfw,
@@ -509,9 +531,24 @@ fn write_series_record(tx: &Transaction, key: &str, pos: usize, s: &LibraryEntry
         "ep_bookmarks",
         "entry_shelves",
         "entry_trackers",
+        "entry_overrides",
     ] {
         tx.prepare_cached(&format!("DELETE FROM {tbl} WHERE key = ?1"))?
             .execute([key])?;
+    }
+
+    if s.has_overrides() {
+        tx.prepare_cached(
+            "INSERT INTO entry_overrides(key, title, cover, author, description, content_rating) VALUES(?1, ?2, ?3, ?4, ?5, ?6)",
+        )?
+        .execute(params![
+            key,
+            s.title_override.as_deref(),
+            s.cover_override.as_deref(),
+            s.author_override.as_deref(),
+            s.description_override.as_deref(),
+            s.content_rating_override.as_deref(),
+        ])?;
     }
 
     let mut hidden_stmt =
@@ -859,6 +896,33 @@ impl SqliteStore {
             }
         }
 
+        if let Ok(mut prep_ov) = conn.prepare(
+            "SELECT key, title, cover, author, description, content_rating FROM entry_overrides",
+        ) {
+            if let Ok(rows) = prep_ov.query_map([], |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, Option<String>>(1)?,
+                    row.get::<_, Option<String>>(2)?,
+                    row.get::<_, Option<String>>(3)?,
+                    row.get::<_, Option<String>>(4)?,
+                    row.get::<_, Option<String>>(5)?,
+                ))
+            }) {
+                for item in rows.flatten() {
+                    let (entry_key, title, cover, author, description, content_rating) = item;
+                    if let Some(&idx) = key_ix.get(entry_key.as_str()) {
+                        let entry = &mut data.series[idx];
+                        entry.title_override = title;
+                        entry.cover_override = cover;
+                        entry.author_override = author;
+                        entry.description_override = description;
+                        entry.content_rating_override = content_rating;
+                    }
+                }
+            }
+        }
+
         let mut prep_cats = conn.prepare("SELECT key, kind, category FROM entry_shelves ORDER BY key, kind, pos")?;
         for item in prep_cats.query_map([], |row| {
             Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?, row.get::<_, i64>(2)?))
@@ -1116,6 +1180,11 @@ mod tests {
             cleared_ts: 13,
             bookmarked: false,
             read_later: false,
+            title_override: None,
+            cover_override: None,
+            author_override: None,
+            description_override: None,
+            content_rating_override: None,
         };
         Data {
             series: vec![series],

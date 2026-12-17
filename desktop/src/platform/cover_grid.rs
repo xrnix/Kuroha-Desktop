@@ -343,24 +343,32 @@ pub fn cover(
     badge: usize,
 ) -> AnyElement {
     let border = if crate::is_light() {
-        rgba(0x0000001A)
+        rgba(0x00000018)
     } else {
-        rgba(0xFFFFFF1A)
+        rgba(0xFFFFFF1C)
     };
     div()
         .relative()
         .flex_none()
         .w(u(w))
         .h(u(h))
-        .rounded(u(8.0))
+        .rounded(u(10.0))
         .overflow_hidden()
         .border_1()
         .border_color(border)
         .bg(crate::rgb(CLR_BG))
-        .shadow_sm()
+        .shadow(crate::shadow_card())
         .map(|d| match image {
-            Some(pic) => d.child(img(pic).size_full().object_fit(ObjectFit::Cover)),
+            Some(pic) => d
+                .child(img(pic).size_full().object_fit(ObjectFit::Cover))
+                .child(
+                    div()
+                        .absolute()
+                        .inset_0()
+                        .bg(crate::vignette_bottom(0.28)),
+                ),
             None => d
+                .bg(crate::rgb(crate::CLR_SURFACE))
                 .flex()
                 .items_center()
                 .justify_center()
@@ -377,11 +385,11 @@ pub fn cover(
                     .top(u(6.0))
                     .right(u(6.0))
                     .h(u(20.0))
-                    .px(u(6.0))
-                    .rounded(u(5.0))
+                    .px(u(6.5))
+                    .rounded(u(6.0))
                     .border_1()
-                    .border_color(crate::rgb(CLR_LINE))
-                    .bg(rgba((CLR_BG << 8) | 0xE0))
+                    .border_color(crate::rgb(crate::CLR_LINE))
+                    .bg(rgba((CLR_BG << 8) | 0xE6))
                     .flex()
                     .items_center()
                     .justify_center()

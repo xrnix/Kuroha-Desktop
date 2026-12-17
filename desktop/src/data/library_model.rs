@@ -70,6 +70,16 @@ pub struct LibraryEntry {
     pub bookmarked: bool,
     #[serde(default)]
     pub read_later: bool,
+    #[serde(default)]
+    pub title_override: Option<String>,
+    #[serde(default)]
+    pub cover_override: Option<String>,
+    #[serde(default)]
+    pub author_override: Option<String>,
+    #[serde(default)]
+    pub description_override: Option<String>,
+    #[serde(default)]
+    pub content_rating_override: Option<String>,
 }
 
 #[derive(Serialize, Deserialize, Clone, PartialEq, Debug, Default)]
@@ -143,7 +153,22 @@ pub struct ReadCursor {
     pub scroll: f32,
 }
 
+pub const NOVEL_SOURCE_PREFIX: &str = "NOVEL_";
+
 impl LibraryEntry {
+    pub fn is_novel(&self) -> bool {
+        self.source.starts_with(NOVEL_SOURCE_PREFIX)
+            || self
+                .manga
+                .get("_is_novel")
+                .and_then(Value::as_bool)
+                .unwrap_or(false)
+    }
+
+    pub fn novel_plugin_id(&self) -> Option<&str> {
+        self.source.strip_prefix(NOVEL_SOURCE_PREFIX)
+    }
+
     pub fn new(source: String, origin_label: String, manga: Value) -> Self {
         Self {
             source,
@@ -165,7 +190,48 @@ impl LibraryEntry {
             cleared_ts: 0,
             bookmarked: false,
             read_later: false,
+            title_override: None,
+            cover_override: None,
+            author_override: None,
+            description_override: None,
+            content_rating_override: None,
         }
+    }
+
+    pub fn display_title(&self) -> String {
+        if let Some(t) = self.title_override.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            return t.to_string();
+        }
+        self.manga.get("title").and_then(Value::as_str).unwrap_or("").to_string()
+    }
+
+    pub fn display_cover(&self) -> String {
+        if let Some(c) = self.cover_override.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            return c.to_string();
+        }
+        self.manga.get("thumbnail_url").and_then(Value::as_str).unwrap_or("").to_string()
+    }
+
+    pub fn display_author(&self) -> String {
+        if let Some(a) = self.author_override.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            return a.to_string();
+        }
+        self.manga.get("author").and_then(Value::as_str).unwrap_or("").to_string()
+    }
+
+    pub fn display_description(&self) -> String {
+        if let Some(d) = self.description_override.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            return d.to_string();
+        }
+        self.manga.get("description").and_then(Value::as_str).unwrap_or("").to_string()
+    }
+
+    pub fn has_overrides(&self) -> bool {
+        self.title_override.as_deref().is_some_and(|s| !s.trim().is_empty())
+            || self.cover_override.as_deref().is_some_and(|s| !s.trim().is_empty())
+            || self.author_override.as_deref().is_some_and(|s| !s.trim().is_empty())
+            || self.description_override.as_deref().is_some_and(|s| !s.trim().is_empty())
+            || self.content_rating_override.as_deref().is_some_and(|s| !s.trim().is_empty())
     }
 
     fn is_retained(&self) -> bool {
@@ -505,6 +571,10 @@ pub struct AppPrefs {
     #[serde(default)]
     pub hide_progress_badges: bool,
     #[serde(default)]
+    pub light_theme: bool,
+    #[serde(default = "default_color_scheme")]
+    pub color_scheme: String,
+    #[serde(default)]
     pub auto_clear_read_downloads: bool,
     #[serde(default)]
     pub discord_rpc: bool,
@@ -531,10 +601,57 @@ pub struct AppPrefs {
     pub reader_dim_percent: u8,
     #[serde(default)]
     pub reader_warm_tint: bool,
+    #[serde(default = "default_color_filter")]
+    pub reader_color_filter: String,
+    #[serde(default)]
+    pub app_lock_pin_hash: String,
+    // Novel reader defaults (Settings → Novels & in-reader settings modal)
+    #[serde(default = "default_novel_font")]
+    pub novel_font_family: String,
+    #[serde(default)]
+    pub novel_custom_font_path: String,
+    #[serde(default)]
+    pub novel_custom_font_name: String,
+    #[serde(default = "default_novel_font_size")]
+    pub novel_font_size: u8,
+    #[serde(default = "default_novel_line_height")]
+    pub novel_line_height: u8,
+    #[serde(default = "default_novel_theme")]
+    pub novel_theme: String,
+    #[serde(default)]
+    pub novel_bionic: bool,
+    #[serde(default = "default_novel_bionic_strength")]
+    pub novel_bionic_strength: u8,
+    #[serde(default = "default_novel_para_spacing")]
+    pub novel_para_spacing: u8,
+    #[serde(default = "default_novel_column_width")]
+    pub novel_column_width: u16,
+    #[serde(default = "default_novel_text_align")]
+    pub novel_text_align: String,
+    #[serde(default)]
+    pub novel_first_line_indent: bool,
+    #[serde(default = "default_true")]
+    pub novel_show_progress_bar: bool,
+    #[serde(default = "default_true")]
+    pub novel_show_meta: bool,
+    #[serde(default)]
+    pub novel_dim_chrome: bool,
+    #[serde(default = "default_true")]
+    pub novel_auto_mark_read: bool,
+    #[serde(default = "default_true")]
+    pub novel_page_card: bool,
+    #[serde(default = "default_novel_text_brightness")]
+    pub novel_text_brightness: u8,
+    #[serde(default)]
+    pub novel_prefs_updated_at: i64,
     #[serde(default)]
     pub webtoon_zoom_out: u8,
     #[serde(default = "default_scroll_speed")]
     pub webtoon_scroll_speed: u8,
+    #[serde(default = "default_true")]
+    pub reader_arbitrary_zoom: bool,
+    #[serde(default = "default_reader_scale_mode")]
+    pub reader_scale_mode: String,
     // Cross-platform Google Drive Sync (compatible with Kuroha Android schema v3)
     #[serde(default)]
     pub gdrive_client_id: String,
@@ -570,6 +687,64 @@ pub struct AppPrefs {
 
 fn default_true() -> bool {
     true
+}
+
+fn default_color_scheme() -> String {
+    "basalt".into()
+}
+
+fn default_color_filter() -> String {
+    "none".into()
+}
+
+fn default_reader_scale_mode() -> String {
+    "fit_screen".into()
+}
+
+fn default_novel_font() -> String {
+    "serif".into()
+}
+
+fn default_novel_font_size() -> u8 {
+    18
+}
+
+fn default_novel_line_height() -> u8 {
+    165
+}
+
+fn default_novel_theme() -> String {
+    "app".into()
+}
+
+fn default_novel_bionic_strength() -> u8 {
+    45
+}
+
+fn default_novel_para_spacing() -> u8 {
+    16
+}
+
+fn default_novel_column_width() -> u16 {
+    700
+}
+
+fn default_novel_text_align() -> String {
+    "left".into()
+}
+
+fn default_novel_text_brightness() -> u8 {
+    100
+}
+
+/// Salted SHA-256 hash for optional Privacy App Lock PIN.
+pub fn hash_app_pin(pin: &str) -> String {
+    use sha2::{Digest, Sha256};
+    let mut h = Sha256::new();
+    h.update(b"kuroha-pin-v1:");
+    h.update(pin.as_bytes());
+    let bytes = h.finalize();
+    bytes.iter().map(|b| format!("{b:02x}")).collect()
 }
 
 fn default_scroll_speed() -> u8 {
@@ -685,6 +860,7 @@ pub struct GDriveSyncInput {
     pub source_catalog: Vec<crate::data::gdrive_sync::SourceCatalogEntry>,
     pub prefer_rust: bool,
     pub force_full_merge: bool,
+    pub prefs: AppPrefs,
     pub data_dir: PathBuf,
 }
 
@@ -811,6 +987,10 @@ impl LibraryStore {
         }
         for entry in &mut data.series {
             entry.normalize_read_marks();
+        }
+        let repaired_novels = Self::repair_corrupted_novel_sources(&mut data.series);
+        if repaired_novels {
+            let _ = handle.save(data.clone());
         }
         let gdrive_last_sync = data.prefs.gdrive_last_sync;
         Self {
@@ -1598,6 +1778,7 @@ impl LibraryStore {
         let tombstones = self.data.prefs.gdrive_tombstones.clone();
         let source_catalog = self.source_catalog.clone();
         let prefer_rust = self.data.prefs.source_engine.uses_rust();
+        let prefs_snapshot = self.data.prefs.clone();
         let dir = self.data_dir();
         self.gdrive_in_flight_seq = self.gdrive_dirty_seq;
         self.gdrive_status = SyncState::Syncing;
@@ -1617,6 +1798,7 @@ impl LibraryStore {
             source_catalog,
             prefer_rust,
             force_full_merge,
+            prefs: prefs_snapshot,
             data_dir: dir,
         })
     }
@@ -1654,6 +1836,12 @@ impl LibraryStore {
                     &mut self.data.prefs.gdrive_tombstones,
                 );
                 self.data.series = entry_map.into_values().collect();
+                let sync_dir = self.data_dir();
+                crate::data::gdrive_sync::merge_and_persist_novel_sync(
+                    &payload.replicas,
+                    &mut self.data.prefs,
+                    &sync_dir,
+                );
                 self.data.prefs.gdrive_merged_md5s = payload.outcome.merged_md5s;
                 self.data.prefs.gdrive_last_sync = payload.outcome.synced_at;
                 self.data.prefs.gdrive_last_upload_hash = payload.outcome.upload_hash;
@@ -1677,7 +1865,33 @@ impl LibraryStore {
     }
 
     pub fn mutate_prefs(&mut self, cx: &mut Context<Self>, f: impl FnOnce(&mut AppPrefs)) {
+        let before_novel = (
+            self.data.prefs.novel_font_size,
+            self.data.prefs.novel_line_height,
+            self.data.prefs.novel_para_spacing,
+            self.data.prefs.novel_font_family.clone(),
+            self.data.prefs.novel_theme.clone(),
+            self.data.prefs.novel_text_align.clone(),
+            self.data.prefs.novel_first_line_indent,
+            self.data.prefs.novel_bionic,
+            self.data.prefs.novel_show_meta,
+        );
         f(&mut self.data.prefs);
+        let after_novel = (
+            self.data.prefs.novel_font_size,
+            self.data.prefs.novel_line_height,
+            self.data.prefs.novel_para_spacing,
+            self.data.prefs.novel_font_family.clone(),
+            self.data.prefs.novel_theme.clone(),
+            self.data.prefs.novel_text_align.clone(),
+            self.data.prefs.novel_first_line_indent,
+            self.data.prefs.novel_bionic,
+            self.data.prefs.novel_show_meta,
+        );
+        if before_novel != after_novel {
+            self.data.prefs.novel_prefs_updated_at = epoch_ms();
+            self.mark_gdrive_dirty();
+        }
         self.queue_flush(cx);
         cx.notify();
     }
@@ -1719,6 +1933,78 @@ impl LibraryStore {
         self.data.sites.get(pkg)
     }
 
+    fn repair_corrupted_novel_sources(series: &mut Vec<LibraryEntry>) -> bool {
+        let mut changed = false;
+        let mut to_remove: Vec<usize> = Vec::new();
+        for i in 0..series.len() {
+            if !series[i].is_novel() || series[i].source.starts_with(NOVEL_SOURCE_PREFIX) {
+                continue;
+            }
+            let brand = if let Some(rest) = series[i].source.strip_prefix("rs:") {
+                rest.split("::").next().unwrap_or(rest).to_ascii_lowercase()
+            } else {
+                series[i]
+                    .origin_label
+                    .chars()
+                    .filter(|c| c.is_ascii_alphanumeric())
+                    .map(|c| c.to_ascii_lowercase())
+                    .collect()
+            };
+            if brand.is_empty() {
+                continue;
+            }
+            let fixed_src = format!("{NOVEL_SOURCE_PREFIX}{brand}");
+            let url = series[i].url().to_string();
+            if let Some(existing_idx) = series
+                .iter()
+                .position(|e| e.source == fixed_src && e.url() == url)
+            {
+                let (pinned, added_at, progress, marks, chapters) = {
+                    let bad = &series[i];
+                    (
+                        bad.pinned,
+                        bad.added_at,
+                        bad.progress.clone(),
+                        bad.marks.clone(),
+                        bad.chapters.clone(),
+                    )
+                };
+                let target = &mut series[existing_idx];
+                if pinned && !target.pinned {
+                    target.pinned = true;
+                    if target.added_at == 0 {
+                        target.added_at = added_at;
+                    }
+                }
+                if let Some(bad_prog) = progress {
+                    let take = target
+                        .progress
+                        .as_ref()
+                        .map_or(true, |cur| bad_prog.at > cur.at);
+                    if take {
+                        target.progress = Some(bad_prog);
+                    }
+                }
+                for (ch, read) in marks {
+                    if read {
+                        target.marks.insert(ch, true);
+                    }
+                }
+                if target.chapters.is_empty() && !chapters.is_empty() {
+                    target.chapters = chapters;
+                }
+                to_remove.push(i);
+            } else {
+                series[i].source = fixed_src;
+            }
+            changed = true;
+        }
+        for idx in to_remove.into_iter().rev() {
+            series.remove(idx);
+        }
+        changed
+    }
+
     pub fn remap_sources_for_engine(
         &mut self,
         map_fn: impl Fn(&str, &str) -> Option<(String, String)>,
@@ -1735,6 +2021,9 @@ impl LibraryStore {
             .collect();
         let mut remapped = 0usize;
         for entry in &mut self.data.series {
+            if entry.is_novel() {
+                continue;
+            }
             let Some((new_id, new_name)) = map_fn(&entry.source, &entry.origin_label) else {
                 continue;
             };
@@ -1900,6 +2189,36 @@ pub(crate) fn restore_wiped_cursors(series: &mut Vec<LibraryEntry>, saved: Vec<U
                 }
             }
         }
+    }
+}
+
+impl LibraryStore {
+    pub fn set_entry_overrides(
+        &mut self,
+        source: &str,
+        url: &str,
+        title: Option<String>,
+        cover: Option<String>,
+        author: Option<String>,
+        description: Option<String>,
+        content_rating: Option<String>,
+        cx: &mut Context<Self>,
+    ) {
+        let clean = |v: Option<String>| -> Option<String> {
+            v.and_then(|s| {
+                let t = s.trim().to_string();
+                if t.is_empty() { None } else { Some(t) }
+            })
+        };
+        self.mutate_entries(cx, |list| {
+            if let Some(entry) = list.iter_mut().find(|s| s.source == source && s.url() == url) {
+                entry.title_override = clean(title);
+                entry.cover_override = clean(cover);
+                entry.author_override = clean(author);
+                entry.description_override = clean(description);
+                entry.content_rating_override = clean(content_rating);
+            }
+        });
     }
 }
 

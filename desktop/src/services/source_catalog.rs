@@ -23,6 +23,14 @@ pub struct CatalogSource {
     pub base_url: String,
 }
 
+#[derive(Clone, Debug, Default)]
+pub struct SourceHealth {
+    pub successes: u32,
+    pub failures: u32,
+    pub last_latency_ms: Option<u64>,
+    pub last_ok: Option<bool>,
+}
+
 pub struct ExtensionRegistry {
     host: Arc<JvmBridge>,
     store: Entity<LibraryStore>,
@@ -33,6 +41,7 @@ pub struct ExtensionRegistry {
     pub ready: bool,
     pub busy: HashSet<String>,
     pub errors: HashMap<String, String>,
+    pub health: HashMap<String, SourceHealth>,
     pub index: Option<Arc<Vec<ExtBundle>>>,
     jvm_index: Vec<ExtBundle>,
     rust_brands: Vec<BrandGroup>,
@@ -61,6 +70,7 @@ impl ExtensionRegistry {
             ready: !mode.uses_jvm(),
             busy: HashSet::new(),
             errors: HashMap::new(),
+            health: HashMap::new(),
             index: None,
             jvm_index: Vec::new(),
             rust_brands: Vec::new(),
@@ -90,6 +100,30 @@ impl ExtensionRegistry {
 
     pub fn host(&self) -> &Arc<JvmBridge> {
         &self.host
+    }
+
+    pub fn record_probe(&mut self, source_id: &str, ok: bool, latency_ms: u64, cx: &mut Context<Self>) {
+        let entry = self.health.entry(source_id.to_string()).or_default();
+        if ok {
+            entry.successes = entry.successes.saturating_add(1);
+        } else {
+            entry.failures = entry.failures.saturating_add(1);
+        }
+        entry.last_latency_ms = Some(latency_ms);
+        entry.last_ok = Some(ok);
+        cx.notify();
+    }
+
+    pub fn health_summary(&self, source_id: &str) -> Option<(bool, String)> {
+        let h = self.health.get(source_id)?;
+        let ok = h.last_ok.unwrap_or(h.failures == 0);
+        let lat = h.last_latency_ms.map(|ms| format!("{ms}ms")).unwrap_or_default();
+        let label = if ok {
+            if lat.is_empty() { "OK".into() } else { format!("OK · {lat}") }
+        } else {
+            format!("Err ({})", h.failures)
+        };
+        Some((ok, label))
     }
 
     pub fn apply_engine_mode(&mut self, mode: SourceEngineMode, cx: &mut Context<Self>) {
@@ -481,6 +515,9 @@ impl ExtensionRegistry {
     /// Auto-map a stored source ID from the inactive engine to the matching installed source
     /// on the active engine when in `RustOnly` or `JvmOnly` mode. Disabled in `Both` mode.
     pub fn auto_map_source(&self, id: &str, name: &str) -> Option<SourceHandle> {
+        if id.starts_with(crate::store::NOVEL_SOURCE_PREFIX) {
+            return None;
+        }
         let mode = self.host.mode();
         if mode == SourceEngineMode::Both || self.sources.is_empty() {
             return None;
@@ -693,6 +730,16 @@ impl ExtensionRegistry {
     }
 
     pub fn resolve_source_or_stub(&self, id: &str, name: &str) -> SourceHandle {
+        if id.starts_with(crate::store::NOVEL_SOURCE_PREFIX) {
+            return SourceHandle {
+                host: self.host.clone(),
+                id: id.into(),
+                name: name.into(),
+                lang: "en".into(),
+                base_url: String::new(),
+                installed: true,
+            };
+        }
         self.source(id)
             .or_else(|| self.auto_map_source(id, name))
             .unwrap_or_else(|| SourceHandle {

@@ -2,7 +2,7 @@
 
 use crate::covers::{CoverStore, CoverSource};
 use crate::images::TextureCache;
-use crate::controls::{InputSignal, InputField};
+use crate::controls::{InputSignal, InputField, SegmentControl};
 use crate::store::{LibraryStore, initial_hidden_groups, epoch_ms, group_chapter_counts, filter_visible_chapters};
 use crate::{
     CLR_ACCENT, CLR_ACCENT_FG, CLR_BG, CLR_BODY, CLR_FAINT, CLR_HOVER, CLR_LINE, CLR_MUTED, CLR_RULE, CLR_SURFACE, SourceHandle, CLR_TEXT, pill, u,
@@ -107,9 +107,11 @@ enum DlSelectMode {
 struct DownloadModalState {
     open: bool,
     mode: DlSelectMode,
+    mode_seg: SegmentControl,
     count: usize,
     range_input: Entity<InputField>,
     format: Option<crate::downloads::ArchiveFormat>,
+    fmt_seg: SegmentControl,
     skip_existing: bool,
     high_priority: bool,
     start_paused: bool,
@@ -126,9 +128,11 @@ impl DownloadModalState {
         Self {
             open: false,
             mode: DlSelectMode::Unread,
+            mode_seg: SegmentControl::new(&["Unread", "Next N", "First N", "Range", "All"], 0),
             count: 10,
             range_input,
             format: None,
+            fmt_seg: SegmentControl::new(&["Default", "CBZ", "Folder"], 0),
             skip_existing: true,
             high_priority: false,
             start_paused: false,
@@ -160,6 +164,11 @@ pub struct SeriesDrawer {
     cat_popover: CategoryPopover,
     dl_modal: DownloadModalState,
     save_modal_open: bool,
+    edit_meta_open: bool,
+    meta_title_input: Entity<InputField>,
+    meta_author_input: Entity<InputField>,
+    meta_cover_input: Entity<InputField>,
+    meta_desc_input: Entity<InputField>,
     context_menu: Option<(usize, Point<gpui::Pixels>)>,
     tracking_drawer: Option<Entity<crate::tracking::TrackerPanel>>,
     query: String,
@@ -271,6 +280,11 @@ impl SeriesDrawer {
             cat_popover: CategoryPopover::new(cx),
             dl_modal: DownloadModalState::new(cx),
             save_modal_open: false,
+            edit_meta_open: false,
+            meta_title_input: cx.new(|cx| { let mut f = InputField::new("Custom title override…", cx); f.icon = false; f }),
+            meta_author_input: cx.new(|cx| { let mut f = InputField::new("Custom author override…", cx); f.icon = false; f }),
+            meta_cover_input: cx.new(|cx| { let mut f = InputField::new("Custom cover image URL…", cx); f.icon = false; f }),
+            meta_desc_input: cx.new(|cx| { let mut f = InputField::new("Custom synopsis override…", cx); f.icon = false; f }),
             context_menu: None,
             tracking_drawer: None,
             query: String::new(),
@@ -288,8 +302,155 @@ impl SeriesDrawer {
         view
     }
 
+    fn is_novel(&self) -> bool {
+        self.source.id.starts_with(crate::store::NOVEL_SOURCE_PREFIX)
+    }
+
     fn refresh_from_source(&mut self, cx: &mut Context<Self>) {
         if self.refreshing || self.offline_only || !self.source.installed {
+            return;
+        }
+        if self.is_novel() {
+            let plugin_id = self
+                .source
+                .id
+                .strip_prefix(crate::store::NOVEL_SOURCE_PREFIX)
+                .unwrap_or_default()
+                .to_string();
+            let novel_path = self.manga_url().to_string();
+            let existing = self.manga.clone();
+            self.refreshing = true;
+            self.errored = false;
+            self.status_note = if self.all_chapters.is_empty() {
+                "loading chapters…".into()
+            } else {
+                "".into()
+            };
+            cx.notify();
+
+            cx.spawn(async move |weak, cx| {
+                let res = cx
+                    .background_executor()
+                    .spawn(async move {
+                        if plugin_id == "__local_epub__" {
+                            let book = crate::services::novel_addon::parse_epub(
+                                std::path::Path::new(&novel_path),
+                            )?;
+                            let title = if book.title.is_empty() {
+                                existing["title"].as_str().unwrap_or("EPUB").to_string()
+                            } else {
+                                book.title
+                            };
+                            let manga_val = json!({
+                                "title": title,
+                                "url": novel_path,
+                                "thumbnailUrl": existing["thumbnailUrl"].as_str().unwrap_or(""),
+                                "author": book.author.unwrap_or_default(),
+                                "description": book.description.unwrap_or_default(),
+                                "genre": [],
+                                "status": 2,
+                                "_is_novel": true,
+                            });
+                            let chapters: Vec<Value> = book
+                                .chapters
+                                .into_iter()
+                                .enumerate()
+                                .rev()
+                                .map(|(i, c)| {
+                                    json!({
+                                        "url": c.href,
+                                        "name": c.title,
+                                        "chapterNumber": (i + 1) as f32,
+                                        "dateUpload": 0,
+                                    })
+                                })
+                                .collect();
+                            Ok::<(Value, Vec<Value>), String>((manga_val, chapters))
+                        } else {
+                            let details = crate::services::novel_addon::get_details(
+                                &plugin_id,
+                                &novel_path,
+                            )?;
+                            let title = if details.name.is_empty() {
+                                existing["title"].as_str().unwrap_or("Untitled").to_string()
+                            } else {
+                                details.name
+                            };
+                            let cover = if details.cover.is_empty() {
+                                existing["thumbnailUrl"].as_str().unwrap_or("").to_string()
+                            } else {
+                                details.cover
+                            };
+                            let status_code = match details
+                                .status
+                                .as_deref()
+                                .unwrap_or("")
+                                .to_ascii_lowercase()
+                                .as_str()
+                            {
+                                s if s.contains("ongoing") || s.contains("publishing") => 1,
+                                s if s.contains("complete") || s.contains("finished") => 2,
+                                s if s.contains("hiatus") => 6,
+                                s if s.contains("cancel") || s.contains("dropped") => 5,
+                                _ => 0,
+                            };
+                            let manga_val = json!({
+                                "title": title,
+                                "url": novel_path,
+                                "thumbnailUrl": cover,
+                                "author": details.author.unwrap_or_default(),
+                                "description": details.summary.unwrap_or_default(),
+                                "genre": details.genres,
+                                "status": status_code,
+                                "_is_novel": true,
+                            });
+                            // Reverse so newest chapter is at index 0 and Chapter 1 is at the end,
+                            // matching SeriesDrawer's newest-first convention.
+                            let chapters: Vec<Value> = details
+                                .chapters
+                                .into_iter()
+                                .enumerate()
+                                .rev()
+                                .map(|(i, c)| {
+                                    json!({
+                                        "url": c.path,
+                                        "name": c.name,
+                                        "chapterNumber": c.chapter_number.unwrap_or((i + 1) as f32),
+                                        "dateUpload": 0,
+                                    })
+                                })
+                                .collect();
+                            Ok((manga_val, chapters))
+                        }
+                    })
+                    .await;
+
+                let _ = weak.update(cx, |view, cx| {
+                    view.refreshing = false;
+                    match res {
+                        Ok((manga_val, chapters)) => {
+                            view.manga = manga_val;
+                            view.desc_blocks = view.manga["description"]
+                                .as_str()
+                                .map(strip_alternate_titles)
+                                .filter(|txt| !txt.trim().is_empty())
+                                .map(|txt| crate::rich::parse(&txt))
+                                .unwrap_or_default();
+                            view.all_chapters = Arc::new(chapters);
+                            view.group_counts = group_chapter_counts(&view.all_chapters);
+                            view.mark_dirty(cx);
+                            view.status_note = "".into();
+                            view.persist_if_saved(cx, |_| {});
+                        }
+                        Err(err) => {
+                            view.errored = true;
+                            view.status_note = err.into();
+                        }
+                    }
+                    cx.notify();
+                });
+            })
+            .detach();
             return;
         }
         let stored = self
@@ -551,7 +712,6 @@ impl SeriesDrawer {
         if !self.dl_modal.open {
             return None;
         }
-        use crate::catalog::chip_button;
         use crate::downloads::{ArchiveFormat, EnqueueOptions};
         use crate::pages::library_collection::smooth_toggle_row;
 
@@ -559,49 +719,15 @@ impl SeriesDrawer {
         let ready_count = selected_rows.len();
         let mode = self.dl_modal.mode;
         let count = self.dl_modal.count;
-        let fmt = self.dl_modal.format;
         let skip_existing = self.dl_modal.skip_existing;
         let high_priority = self.dl_modal.high_priority;
         let start_paused = self.dl_modal.start_paused;
-
-        let mode_tab = |id: &'static str, label: &'static str, target: DlSelectMode| {
-            let active = mode == target;
-            div()
-                .id(id)
-                .flex_1()
-                .h(u(32.0))
-                .px(u(8.0))
-                .rounded(u(crate::R_SM))
-                .flex()
-                .items_center()
-                .justify_center()
-                .cursor_pointer()
-                .text_size(u(12.0))
-                .font_weight(if active {
-                    FontWeight::SEMIBOLD
-                } else {
-                    FontWeight::NORMAL
-                })
-                .when(active, |d| {
-                    d.bg(crate::rgb(CLR_ACCENT))
-                        .text_color(crate::rgb(CLR_BG))
-                })
-                .when(!active, |d| {
-                    d.text_color(crate::rgb(CLR_MUTED))
-                        .hover(|s| s.bg(crate::rgb(CLR_HOVER)).text_color(crate::rgb(CLR_TEXT)))
-                })
-                .child(label)
-                .on_click(cx.listener(move |this, _, _, cx| {
-                    this.dl_modal.mode = target;
-                    cx.notify();
-                }))
-        };
 
         let stepper_section = matches!(mode, DlSelectMode::NextUnread | DlSelectMode::FirstN).then(|| {
             let presets = [5usize, 10, 25, 50];
             div()
                 .px(u(14.0))
-                .py(u(12.0))
+                .py(u(11.0))
                 .rounded(u(crate::R_MD))
                 .bg(crate::rgb(CLR_BG))
                 .border_1()
@@ -618,8 +744,8 @@ impl SeriesDrawer {
                         .child(
                             div()
                                 .id("dl-step-dec")
-                                .size(u(30.0))
-                                .rounded(u(crate::R_SM))
+                                .size(u(28.0))
+                                .rounded_full()
                                 .border_1()
                                 .border_color(crate::rgb(CLR_LINE))
                                 .bg(crate::rgb(CLR_SURFACE))
@@ -627,7 +753,7 @@ impl SeriesDrawer {
                                 .items_center()
                                 .justify_center()
                                 .cursor_pointer()
-                                .text_size(u(15.0))
+                                .text_size(u(14.0))
                                 .text_color(crate::rgb(CLR_TEXT))
                                 .hover(|s| s.bg(crate::rgb(CLR_HOVER)))
                                 .child("−")
@@ -638,11 +764,11 @@ impl SeriesDrawer {
                         )
                         .child(
                             div()
-                                .min_w(u(54.0))
+                                .min_w(u(48.0))
                                 .flex()
                                 .justify_center()
                                 .font_family(crate::fonts::mono())
-                                .text_size(u(15.0))
+                                .text_size(u(14.0))
                                 .font_weight(FontWeight::SEMIBOLD)
                                 .text_color(crate::rgb(CLR_TEXT))
                                 .child(format!("{count}")),
@@ -650,8 +776,8 @@ impl SeriesDrawer {
                         .child(
                             div()
                                 .id("dl-step-inc")
-                                .size(u(30.0))
-                                .rounded(u(crate::R_SM))
+                                .size(u(28.0))
+                                .rounded_full()
                                 .border_1()
                                 .border_color(crate::rgb(CLR_LINE))
                                 .bg(crate::rgb(CLR_SURFACE))
@@ -659,7 +785,7 @@ impl SeriesDrawer {
                                 .items_center()
                                 .justify_center()
                                 .cursor_pointer()
-                                .text_size(u(15.0))
+                                .text_size(u(14.0))
                                 .text_color(crate::rgb(CLR_TEXT))
                                 .hover(|s| s.bg(crate::rgb(CLR_HOVER)))
                                 .child("+")
@@ -673,16 +799,16 @@ impl SeriesDrawer {
                     div()
                         .flex()
                         .items_center()
-                        .gap(u(4.0))
+                        .gap(u(5.0))
                         .children(presets.into_iter().map(|n| {
                             let active = count == n;
                             div()
                                 .id(("dl-preset", n))
-                                .h(u(28.0))
+                                .h(u(26.0))
                                 .px(u(10.0))
-                                .rounded(u(crate::R_SM))
+                                .rounded_full()
                                 .border_1()
-                                .border_color(crate::rgb(if active { CLR_ACCENT } else { CLR_RULE }))
+                                .border_color(crate::rgb(if active { CLR_LINE } else { CLR_RULE }))
                                 .bg(crate::rgb(if active { CLR_SURFACE } else { CLR_BG }))
                                 .flex()
                                 .items_center()
@@ -690,8 +816,9 @@ impl SeriesDrawer {
                                 .cursor_pointer()
                                 .font_family(crate::fonts::mono())
                                 .text_size(u(11.5))
-                                .text_color(crate::rgb(if active { CLR_ACCENT_FG } else { CLR_MUTED }))
-                                .hover(|s| s.text_color(crate::rgb(CLR_TEXT)))
+                                .font_weight(if active { FontWeight::SEMIBOLD } else { FontWeight::NORMAL })
+                                .text_color(crate::rgb(if active { CLR_TEXT } else { CLR_MUTED }))
+                                .hover(|s| s.bg(crate::rgb(CLR_HOVER)).text_color(crate::rgb(CLR_TEXT)))
                                 .child(format!("{n}"))
                                 .on_click(cx.listener(move |this, _, _, cx| {
                                     this.dl_modal.count = n;
@@ -720,40 +847,6 @@ impl SeriesDrawer {
                         .child("Examples: 1, 3, 5-10, 12.5 or all"),
                 )
         });
-
-        let fmt_btn = |id: &'static str, label: &'static str, target: Option<ArchiveFormat>| {
-            let active = fmt == target;
-            div()
-                .id(id)
-                .h(u(28.0))
-                .px(u(11.0))
-                .rounded(u(crate::R_SM))
-                .flex()
-                .items_center()
-                .justify_center()
-                .cursor_pointer()
-                .text_size(u(12.0))
-                .font_weight(if active {
-                    FontWeight::SEMIBOLD
-                } else {
-                    FontWeight::NORMAL
-                })
-                .when(active, |d| {
-                    d.bg(crate::rgb(CLR_SURFACE))
-                        .border_1()
-                        .border_color(crate::rgb(CLR_LINE))
-                        .text_color(crate::rgb(CLR_TEXT))
-                })
-                .when(!active, |d| {
-                    d.text_color(crate::rgb(CLR_MUTED))
-                        .hover(|s| s.text_color(crate::rgb(CLR_TEXT)))
-                })
-                .child(label)
-                .on_click(cx.listener(move |this, _, _, cx| {
-                    this.dl_modal.format = target;
-                    cx.notify();
-                }))
-        };
 
         let summary_text = if ready_count == 0 && skipped > 0 {
             format!("All {skipped} matching chapters already saved or queued")
@@ -795,20 +888,21 @@ impl SeriesDrawer {
                     div()
                         .id("dl-modal-card")
                         .occlude()
-                        .w(u(548.0))
+                        .w(u(540.0))
                         .max_w_full()
-                        .p(u(24.0))
+                        .p(u(22.0))
                         .rounded(u(crate::R_LG))
                         .bg(crate::rgb(CLR_SURFACE))
                         .border_1()
                         .border_color(crate::rgb(CLR_LINE))
+                        .shadow(crate::shadow_floating())
                         .flex()
                         .flex_col()
-                        .gap(u(16.0))
+                        .gap(u(14.0))
                         .on_click(cx.listener(|_, _, _, cx| cx.stop_propagation()))
                         .child(
                             div()
-                                .pb(u(14.0))
+                                .pb(u(12.0))
                                 .border_b_1()
                                 .border_color(crate::rgb(CLR_RULE))
                                 .flex()
@@ -824,32 +918,46 @@ impl SeriesDrawer {
                                         .child(
                                             div()
                                                 .font_family(crate::fonts::mono())
-                                                .text_size(u(10.5))
-                                                .text_color(crate::rgb(CLR_ACCENT_FG))
+                                                .text_size(u(10.0))
+                                                .text_color(crate::rgb(CLR_MUTED))
                                                 .child("OFFLINE ARCHIVE"),
                                         )
                                         .child(
                                             div()
-                                                .text_size(u(17.0))
+                                                .text_size(u(16.5))
                                                 .font_weight(FontWeight::SEMIBOLD)
                                                 .text_color(crate::rgb(CLR_TEXT))
                                                 .child("Download Chapters"),
                                         )
                                         .child(
                                             div()
-                                                .text_size(u(12.5))
+                                                .text_size(u(12.0))
                                                 .text_color(crate::rgb(CLR_MUTED))
                                                 .truncate()
                                                 .child(self.title_str()),
                                         ),
                                 )
                                 .child(
-                                    chip_button("dl-modal-close", "Close", false).on_click(
-                                        cx.listener(|this, _, _, cx| {
+                                    div()
+                                        .id("dl-modal-close")
+                                        .h(u(28.0))
+                                        .px(u(11.0))
+                                        .rounded_full()
+                                        .border_1()
+                                        .border_color(crate::rgb(CLR_RULE))
+                                        .bg(crate::rgb(CLR_BG))
+                                        .flex()
+                                        .items_center()
+                                        .justify_center()
+                                        .cursor_pointer()
+                                        .text_size(u(12.0))
+                                        .text_color(crate::rgb(CLR_MUTED))
+                                        .hover(|s| s.bg(crate::rgb(CLR_HOVER)).text_color(crate::rgb(CLR_TEXT)))
+                                        .child("Close")
+                                        .on_click(cx.listener(|this, _, _, cx| {
                                             this.dl_modal.open = false;
                                             cx.notify();
-                                        }),
-                                    ),
+                                        })),
                                 ),
                         )
                         .child(
@@ -860,26 +968,24 @@ impl SeriesDrawer {
                                 .child(
                                     div()
                                         .font_family(crate::fonts::mono())
-                                        .text_size(u(10.5))
+                                        .text_size(u(10.0))
                                         .text_color(crate::rgb(CLR_MUTED))
                                         .child("CHAPTER SCOPE"),
                                 )
-                                .child(
-                                    div()
-                                        .p(u(4.0))
-                                        .rounded(u(crate::R_MD))
-                                        .bg(crate::rgb(CLR_BG))
-                                        .border_1()
-                                        .border_color(crate::rgb(CLR_RULE))
-                                        .flex()
-                                        .items_center()
-                                        .gap(u(4.0))
-                                        .child(mode_tab("dl-m-unread", "Unread", DlSelectMode::Unread))
-                                        .child(mode_tab("dl-m-next", "Next N", DlSelectMode::NextUnread))
-                                        .child(mode_tab("dl-m-first", "First N", DlSelectMode::FirstN))
-                                        .child(mode_tab("dl-m-range", "Range", DlSelectMode::CustomRange))
-                                        .child(mode_tab("dl-m-all", "All", DlSelectMode::All)),
-                                ),
+                                .child(self.dl_modal.mode_seg.render_compact(
+                                    "dl-mode-seg",
+                                    cx.listener(|this, idx: &usize, _, cx| {
+                                        this.dl_modal.mode_seg.pick(*idx);
+                                        this.dl_modal.mode = match *idx {
+                                            0 => DlSelectMode::Unread,
+                                            1 => DlSelectMode::NextUnread,
+                                            2 => DlSelectMode::FirstN,
+                                            3 => DlSelectMode::CustomRange,
+                                            _ => DlSelectMode::All,
+                                        };
+                                        cx.notify();
+                                    }),
+                                )),
                         )
                         .children(stepper_section)
                         .children(range_section)
@@ -911,7 +1017,7 @@ impl SeriesDrawer {
                                                         .text_size(u(13.0))
                                                         .font_weight(FontWeight::MEDIUM)
                                                         .text_color(crate::rgb(CLR_TEXT))
-                                                        .child("Archive Format"),
+                                                        .child("Archive format"),
                                                 )
                                                 .child(
                                                     div()
@@ -920,20 +1026,18 @@ impl SeriesDrawer {
                                                         .child("Choose how downloaded chapters are stored"),
                                                 ),
                                         )
-                                        .child(
-                                            div()
-                                                .p(u(3.0))
-                                                .rounded(u(crate::R_SM))
-                                                .bg(crate::rgb(CLR_BG))
-                                                .border_1()
-                                                .border_color(crate::rgb(CLR_RULE))
-                                                .flex()
-                                                .items_center()
-                                                .gap(u(2.0))
-                                                .child(fmt_btn("dl-f-def", "Default", None))
-                                                .child(fmt_btn("dl-f-cbz", "CBZ", Some(ArchiveFormat::Cbz)))
-                                                .child(fmt_btn("dl-f-dir", "Folder", Some(ArchiveFormat::Pages))),
-                                        ),
+                                        .child(self.dl_modal.fmt_seg.render_compact(
+                                            "dl-fmt-seg",
+                                            cx.listener(|this, idx: &usize, _, cx| {
+                                                this.dl_modal.fmt_seg.pick(*idx);
+                                                this.dl_modal.format = match *idx {
+                                                    1 => Some(ArchiveFormat::Cbz),
+                                                    2 => Some(ArchiveFormat::Pages),
+                                                    _ => None,
+                                                };
+                                                cx.notify();
+                                            }),
+                                        )),
                                 )
                                 .child(
                                     div()
@@ -1138,6 +1242,7 @@ impl SeriesDrawer {
                         .bg(crate::rgb(CLR_SURFACE))
                         .border_1()
                         .border_color(crate::rgb(CLR_LINE))
+                        .shadow(crate::shadow_floating())
                         .flex()
                         .flex_col()
                         .gap(u(14.0))
@@ -1160,13 +1265,13 @@ impl SeriesDrawer {
                                         .child(
                                             div()
                                                 .font_family(crate::fonts::mono())
-                                                .text_size(u(10.5))
-                                                .text_color(crate::rgb(CLR_ACCENT_FG))
+                                                .text_size(u(10.0))
+                                                .text_color(crate::rgb(CLR_MUTED))
                                                 .child("SAVE & ORGANIZE"),
                                         )
                                         .child(
                                             div()
-                                                .text_size(u(16.0))
+                                                .text_size(u(16.5))
                                                 .font_weight(FontWeight::SEMIBOLD)
                                                 .text_color(crate::rgb(CLR_TEXT))
                                                 .truncate()
@@ -1506,8 +1611,8 @@ impl SeriesDrawer {
             .rounded(u(crate::R_MD))
             .border_1()
             .border_color(crate::rgb(CLR_LINE))
-            .bg(crate::rgb(CLR_SURFACE))
-            .shadow_lg()
+            .bg(crate::surface_elevated())
+            .shadow(crate::shadow_floating())
             .child(
                 div()
                     .px(u(12.0))
@@ -1637,8 +1742,8 @@ impl SeriesDrawer {
             .rounded(u(crate::R_MD))
             .border_1()
             .border_color(crate::rgb(CLR_LINE))
-            .bg(crate::rgb(CLR_SURFACE))
-            .shadow_lg()
+            .bg(crate::surface_elevated())
+            .shadow(crate::shadow_floating())
             .child(
                 div()
                     .px(u(12.0))
@@ -2129,7 +2234,7 @@ impl SeriesDrawer {
                                             this.refresh_from_source(cx);
                                         })),
                                 )
-                                .when(!web_url.is_empty(), |d| {
+                                .when(!web_url.is_empty() && !self.is_novel(), |d| {
                                     d.child(
                                         div()
                                             .id("manga-webview")
@@ -2287,8 +2392,8 @@ impl SeriesDrawer {
             .rounded(u(crate::R_LG))
             .border_1()
             .border_color(crate::rgb(CLR_LINE))
-            .bg(crate::rgb(CLR_SURFACE))
-            .shadow_lg()
+            .bg(crate::surface_elevated())
+            .shadow(crate::shadow_floating())
             .occlude()
             .children(rows)
             .on_mouse_down_out(cx.listener(|view, _, _, cx| {
@@ -2311,8 +2416,13 @@ impl SeriesDrawer {
     }
 
     fn render_monograph_rail(&mut self, cx: &mut Context<Self>) -> AnyElement {
+        let is_novel = self.is_novel();
         let art_url = self.manga["thumbnailUrl"].as_str().map(str::to_string);
-        let fetcher = self.source.installed.then(|| CoverSource::Cover(self.source.clone()));
+        let fetcher = if is_novel {
+            Some(CoverSource::RemoteCover)
+        } else {
+            self.source.installed.then(|| CoverSource::Cover(self.source.clone()))
+        };
         let poster = self
             .covers
             .get(&self.cache, fetcher, art_url.as_deref(), |v: &mut SeriesDrawer| &mut v.covers, cx);
@@ -2437,7 +2547,7 @@ impl SeriesDrawer {
                     .into_any_element(),
             );
         }
-        if installed && is_saved {
+        if installed && is_saved && !is_novel {
             utility_links.push(
                 div()
                     .id("migrate")
@@ -2448,6 +2558,20 @@ impl SeriesDrawer {
                     .hover(|s| s.text_color(crate::rgb(CLR_TEXT)))
                     .child("Migrate")
                     .on_click(cx.listener(|_, _, _, cx| cx.emit(DrawerSignal::MigrationView)))
+                    .into_any_element(),
+            );
+        }
+        if is_saved {
+            utility_links.push(
+                div()
+                    .id("edit-meta")
+                    .cursor_pointer()
+                    .font_family(crate::fonts::mono())
+                    .text_size(u(11.0))
+                    .text_color(crate::rgb(CLR_MUTED))
+                    .hover(|s| s.text_color(crate::rgb(CLR_TEXT)))
+                    .child("Edit Info")
+                    .on_click(cx.listener(|this, _, _, cx| this.open_edit_meta_modal(cx)))
                     .into_any_element(),
             );
         }
@@ -2514,34 +2638,47 @@ impl SeriesDrawer {
             )
             .child(
                 div()
-                    .relative()
                     .w(u(272.0))
                     .h(u(396.0))
-                    .rounded(u(crate::R_MD))
-                    .overflow_hidden()
-                    .border_1()
-                    .border_color(crate::rgb(CLR_LINE))
-                    .bg(crate::rgb(CLR_BG))
-                    .when_some(poster, |d, image| {
-                        d.child(img(image).size_full().object_fit(ObjectFit::Cover))
-                    })
-                    .when(read_chaps > 0, |d| {
-                        d.child(
-                            div()
-                                .absolute()
-                                .bottom_0()
-                                .left_0()
-                                .right_0()
-                                .h(u(3.0))
-                                .bg(crate::rgba((CLR_BG << 8) | 0xB8))
-                                .child(
+                    .rounded(u(crate::R_LG))
+                    .shadow(crate::shadow_floating())
+                    .child(
+                        div()
+                            .relative()
+                            .size_full()
+                            .rounded(u(crate::R_LG))
+                            .overflow_hidden()
+                            .border_1()
+                            .border_color(crate::rgb(CLR_LINE))
+                            .bg(crate::rgb(CLR_BG))
+                            .when_some(poster, |d, image| {
+                                d.child(img(image).size_full().object_fit(ObjectFit::Cover))
+                                    .child(
+                                        div()
+                                            .absolute()
+                                            .inset_0()
+                                            .bg(crate::vignette_bottom(0.28)),
+                                    )
+                            })
+                            .when(read_chaps > 0, |d| {
+                                d.child(
                                     div()
-                                        .h_full()
+                                        .absolute()
+                                        .bottom_0()
+                                        .left_0()
+                                        .right_0()
+                                        .h(u(3.5))
+                                        .bg(crate::rgba((CLR_BG << 8) | 0xB8))
+                                        .child(
+                                            div()
+                                                .h_full()
+                                                .shadow(crate::shadow_accent_dot())
                                         .w(relative(read_ratio))
                                         .bg(crate::rgb(CLR_ACCENT)),
                                 ),
                         )
                     }),
+                    ),
             )
             .child(
                 div()
@@ -2557,6 +2694,7 @@ impl SeriesDrawer {
                                 .h(u(40.0))
                                 .rounded(u(crate::R_SM))
                                 .bg(crate::rgb(CLR_ACCENT))
+                                .shadow(crate::shadow_accent_glow())
                                 .flex()
                                 .items_center()
                                 .justify_center()
@@ -2564,7 +2702,11 @@ impl SeriesDrawer {
                                 .text_size(u(13.0))
                                 .font_weight(FontWeight::SEMIBOLD)
                                 .text_color(crate::rgb(CLR_BG))
-                                .hover(|s| s.opacity(0.9))
+                                .hover(|s| {
+                                    s.bg(crate::rgb(crate::CLR_ACCENT_FG))
+                                        .shadow(crate::shadow_accent_glow_hover())
+                                })
+                                .active(|s| s.opacity(0.88))
                                 .child("Migrate to another source")
                                 .on_click(cx.listener(|_, _, _, cx| cx.emit(DrawerSignal::MigrationView))),
                         )
@@ -2578,6 +2720,7 @@ impl SeriesDrawer {
                                 .px(u(14.0))
                                 .rounded(u(crate::R_SM))
                                 .bg(crate::rgb(CLR_ACCENT))
+                                .shadow(crate::shadow_accent_glow())
                                 .flex()
                                 .items_center()
                                 .justify_center()
@@ -2585,7 +2728,11 @@ impl SeriesDrawer {
                                 .text_size(u(13.0))
                                 .font_weight(FontWeight::SEMIBOLD)
                                 .text_color(crate::rgb(CLR_BG))
-                                .hover(|s| s.opacity(0.9))
+                                .hover(|s| {
+                                    s.bg(crate::rgb(crate::CLR_ACCENT_FG))
+                                        .shadow(crate::shadow_accent_glow_hover())
+                                })
+                                .active(|s| s.opacity(0.88))
                                 .child(div().truncate().child(format!("Continue · {name}")))
                                 .on_click(cx.listener(move |this, _, _, cx| {
                                     this.launch_episode(index, page, cx);
@@ -2598,6 +2745,7 @@ impl SeriesDrawer {
                                 .h(u(40.0))
                                 .rounded(u(crate::R_SM))
                                 .bg(crate::rgb(CLR_ACCENT))
+                                .shadow(crate::shadow_accent_glow())
                                 .flex()
                                 .items_center()
                                 .justify_center()
@@ -2605,7 +2753,11 @@ impl SeriesDrawer {
                                 .text_size(u(13.0))
                                 .font_weight(FontWeight::SEMIBOLD)
                                 .text_color(crate::rgb(CLR_BG))
-                                .hover(|s| s.opacity(0.9))
+                                .hover(|s| {
+                                    s.bg(crate::rgb(crate::CLR_ACCENT_FG))
+                                        .shadow(crate::shadow_accent_glow_hover())
+                                })
+                                .active(|s| s.opacity(0.88))
                                 .child("Start Reading")
                                 .on_click(cx.listener(|this, _, _, cx| {
                                     let last = this.index.filtered.len() - 1;
@@ -2645,7 +2797,7 @@ impl SeriesDrawer {
                                     .child(if in_lib { "Saved" } else { "Save" })
                                     .on_click(cx.listener(|this, _, _, cx| this.open_save_modal(cx))),
                             )
-                            .when(installed && has_chapters, |d| {
+                            .when(installed && has_chapters && !is_novel, |d| {
                                 let dl_label = "Download";
                                 d.child(div().w(px(1.0)).h(u(18.0)).bg(crate::rgb(CLR_RULE)))
                                     .child(
@@ -3191,6 +3343,7 @@ impl Render for SeriesDrawer {
         let ctx_menu = self.render_context_menu(cx);
         let dl_modal = self.render_download_modal(cx);
         let save_modal = self.render_save_modal(cx);
+        let edit_meta_modal = self.render_edit_meta_modal(cx);
 
         div()
             .relative()
@@ -3214,7 +3367,199 @@ impl Render for SeriesDrawer {
             .children(ctx_menu)
             .children(dl_modal)
             .children(save_modal)
+            .children(edit_meta_modal)
             .children(self.tracking_drawer.clone())
+    }
+}
+
+impl SeriesDrawer {
+    fn open_edit_meta_modal(&mut self, cx: &mut Context<Self>) {
+        let entry = self.store.read(cx).get(&self.source.id, self.manga_url()).cloned();
+        let t = entry
+            .as_ref()
+            .and_then(|e| e.title_override.clone())
+            .unwrap_or_else(|| self.manga["title"].as_str().unwrap_or("").to_string());
+        let a = entry
+            .as_ref()
+            .and_then(|e| e.author_override.clone())
+            .unwrap_or_else(|| self.manga["author"].as_str().unwrap_or("").to_string());
+        let c = entry
+            .as_ref()
+            .and_then(|e| e.cover_override.clone())
+            .unwrap_or_else(|| self.manga["thumbnail_url"].as_str().unwrap_or("").to_string());
+        let d = entry
+            .as_ref()
+            .and_then(|e| e.description_override.clone())
+            .unwrap_or_else(|| self.manga["description"].as_str().unwrap_or("").to_string());
+
+        self.meta_title_input.update(cx, |f, cx| { f.text = t; cx.notify(); });
+        self.meta_author_input.update(cx, |f, cx| { f.text = a; cx.notify(); });
+        self.meta_cover_input.update(cx, |f, cx| { f.text = c; cx.notify(); });
+        self.meta_desc_input.update(cx, |f, cx| { f.text = d; cx.notify(); });
+        self.edit_meta_open = true;
+        cx.notify();
+    }
+
+    fn render_edit_meta_modal(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        if !self.edit_meta_open {
+            return None;
+        }
+        let field_block = |label: &'static str, field: Entity<InputField>| {
+            div()
+                .flex()
+                .flex_col()
+                .gap(u(4.0))
+                .child(
+                    div()
+                        .font_family(crate::fonts::mono())
+                        .text_size(u(11.0))
+                        .text_color(crate::rgb(CLR_MUTED))
+                        .child(label),
+                )
+                .child(field)
+        };
+        Some(
+            div()
+                .id("edit-meta-backdrop")
+                .absolute()
+                .inset_0()
+                .bg(crate::rgba(0x00000088))
+                .occlude()
+                .flex()
+                .items_center()
+                .justify_center()
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.edit_meta_open = false;
+                    cx.notify();
+                }))
+                .child(
+                    div()
+                        .id("edit-meta-card")
+                        .w(u(480.0))
+                        .p(u(22.0))
+                        .rounded(u(crate::R_LG))
+                        .bg(crate::rgb(CLR_SURFACE))
+                        .border_1()
+                        .border_color(crate::rgb(CLR_LINE))
+                        .flex()
+                        .flex_col()
+                        .gap(u(14.0))
+                        .on_click(|_, _, cx| cx.stop_propagation())
+                        .child(
+                            div()
+                                .text_size(u(17.0))
+                                .font_weight(FontWeight::BOLD)
+                                .text_color(crate::rgb(CLR_TEXT))
+                                .child("Edit Series Metadata"),
+                        )
+                        .child(field_block("TITLE OVERRIDE", self.meta_title_input.clone()))
+                        .child(field_block("AUTHOR OVERRIDE", self.meta_author_input.clone()))
+                        .child(field_block("COVER IMAGE URL", self.meta_cover_input.clone()))
+                        .child(field_block("DESCRIPTION OVERRIDE", self.meta_desc_input.clone()))
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .justify_between()
+                                .pt(u(6.0))
+                                .child(
+                                    div()
+                                        .id("meta-reset-btn")
+                                        .px(u(12.0))
+                                        .py(u(7.0))
+                                        .rounded(u(crate::R_SM))
+                                        .border_1()
+                                        .border_color(crate::rgb(CLR_LINE))
+                                        .text_size(u(12.5))
+                                        .text_color(crate::rgb(CLR_MUTED))
+                                        .cursor_pointer()
+                                        .hover(|s| s.bg(crate::rgb(CLR_HOVER)).text_color(crate::rgb(CLR_TEXT)))
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            let src = this.source.id.clone();
+                                            let url = this.manga_url().to_string();
+                                            this.store.update(cx, |s, cx| {
+                                                s.set_entry_overrides(&src, &url, None, None, None, None, None, cx);
+                                            });
+                                            this.edit_meta_open = false;
+                                            cx.notify();
+                                        }))
+                                        .child("Reset Overrides"),
+                                )
+                                .child(
+                                    div()
+                                        .flex()
+                                        .gap(u(8.0))
+                                        .child(
+                                            div()
+                                                .id("meta-cancel-btn")
+                                                .px(u(12.0))
+                                                .py(u(7.0))
+                                                .rounded(u(crate::R_SM))
+                                                .border_1()
+                                                .border_color(crate::rgb(CLR_LINE))
+                                                .text_size(u(12.5))
+                                                .text_color(crate::rgb(CLR_MUTED))
+                                                .cursor_pointer()
+                                                .on_click(cx.listener(|this, _, _, cx| {
+                                                    this.edit_meta_open = false;
+                                                    cx.notify();
+                                                }))
+                                                .child("Cancel"),
+                                        )
+                                        .child(
+                                            div()
+                                                .id("meta-save-btn")
+                                                .px(u(14.0))
+                                                .py(u(7.0))
+                                                .rounded(u(crate::R_SM))
+                                                .bg(crate::rgb(CLR_ACCENT))
+                                                .text_size(u(12.5))
+                                                .font_weight(FontWeight::SEMIBOLD)
+                                                .text_color(crate::rgb(crate::ON_ACCENT))
+                                                .cursor_pointer()
+                                                .on_click(cx.listener(|this, _, _, cx| {
+                                                    let t = this.meta_title_input.read(cx).text.clone();
+                                                    let a = this.meta_author_input.read(cx).text.clone();
+                                                    let c = this.meta_cover_input.read(cx).text.clone();
+                                                    let d = this.meta_desc_input.read(cx).text.clone();
+                                                    let src = this.source.id.clone();
+                                                    let url = this.manga_url().to_string();
+                                                    if let Some(obj) = this.manga.as_object_mut() {
+                                                        if !t.trim().is_empty() {
+                                                            obj.insert("title".into(), Value::String(t.trim().into()));
+                                                        }
+                                                        if !a.trim().is_empty() {
+                                                            obj.insert("author".into(), Value::String(a.trim().into()));
+                                                        }
+                                                        if !c.trim().is_empty() {
+                                                            obj.insert("thumbnail_url".into(), Value::String(c.trim().into()));
+                                                        }
+                                                        if !d.trim().is_empty() {
+                                                            obj.insert("description".into(), Value::String(d.trim().into()));
+                                                        }
+                                                    }
+                                                    this.store.update(cx, |s, cx| {
+                                                        s.set_entry_overrides(
+                                                            &src,
+                                                            &url,
+                                                            Some(t),
+                                                            Some(c),
+                                                            Some(a),
+                                                            Some(d),
+                                                            None,
+                                                            cx,
+                                                        );
+                                                    });
+                                                    this.edit_meta_open = false;
+                                                    cx.notify();
+                                                }))
+                                                .child("Save"),
+                                        ),
+                                ),
+                        ),
+                )
+                .into_any_element(),
+        )
     }
 }
 

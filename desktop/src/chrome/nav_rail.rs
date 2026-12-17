@@ -16,15 +16,20 @@ struct DraggedSource(String);
 impl Render for RailTooltip {
     fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
         div()
-            .px(u(8.0))
-            .py(u(4.0))
-            .rounded(u(6.0))
-            .bg(crate::rgb(CLR_SURFACE))
+            .px(u(10.0))
+            .py(u(5.0))
+            .rounded(u(7.0))
+            .bg(crate::surface_sheen())
             .border_1()
             .border_color(crate::rgb(CLR_LINE))
+            .shadow(crate::shadow_floating())
             .text_size(u(12.0))
+            .font_weight(FontWeight::MEDIUM)
             .text_color(crate::rgb(CLR_TEXT))
             .child(self.0.clone())
+            .with_animation("rail-tip", crate::fast_anim(), |d, t| {
+                d.ml(u(4.0 * (1.0 - t))).opacity(t)
+            })
     }
 }
 
@@ -42,40 +47,40 @@ fn rail_row(
         .relative()
         .h(u(38.0))
         .px(u(12.0))
-        .rounded(u(crate::R_SM))
+        .rounded(u(crate::R_MD))
         .flex()
         .items_center()
         .gap(u(11.0))
         .when(collapsed, |d| d.justify_center().px_0())
         .cursor_pointer()
-        .text_size(u(14.5))
+        .text_size(u(14.0))
         .text_color(crate::rgb(if active { CLR_TEXT } else { CLR_MUTED }))
         .when(active, |d| {
             d.bg(crate::rgb(CLR_HOVER))
-                .border_1()
-                .border_color(crate::rgb(CLR_LINE))
                 .font_weight(FontWeight::MEDIUM)
         })
         .hover(|s| {
             s.bg(crate::rgb(CLR_HOVER))
                 .text_color(crate::rgb(CLR_TEXT))
         })
-        .active(|s| s.opacity(0.85))
+        .active(|s| s.opacity(0.86))
         .when(active, |d| {
             let stick_key = label.clone();
             d.child(
                 div()
                     .absolute()
                     .left_0()
-                    .w(u(3.0))
+                    .w(u(2.5))
                     .rounded_r(u(1.5))
                     .bg(crate::rgb(CLR_ACCENT))
+                    .shadow(crate::shadow_accent_dot())
                     .with_animation(
                         SharedString::from(format!("rail-stick-{stick_key}")),
-                        crate::fast_anim(),
+                        crate::toggle_anim(),
                         |el, t| {
-                            let inset = 17.0 - 9.0 * t;
-                            el.top(u(inset)).bottom(u(inset)).opacity(t)
+                            let tc = t.clamp(0.0, 1.0);
+                            let inset = (16.0 - 9.0 * tc).max(7.0);
+                            el.top(u(inset)).bottom(u(inset)).opacity(tc)
                         },
                     ),
             )
@@ -243,7 +248,7 @@ impl Root {
             .h(u(34.0))
             .when(collapsed, |d| d.w(u(34.0)).justify_center().px_0())
             .when(!collapsed, |d| d.w_full().px(u(10.0)))
-            .rounded(u(crate::R_SM))
+            .rounded(u(crate::R_MD))
             .border_1()
             .border_color(crate::rgb(CLR_LINE))
             .bg(crate::rgb(CLR_BG))
@@ -259,19 +264,8 @@ impl Root {
             })
             .child(find_ext_icon())
             .when(!collapsed, |d| {
-                d.child(div().flex_1().min_w_0().truncate().text_size(u(13.5)).child("Search"))
-                    .child(
-                        div()
-                            .font_family(crate::fonts::mono())
-                            .text_size(u(11.0))
-                            .text_color(crate::rgb(CLR_MUTED))
-                            .px(u(5.0))
-                            .py(u(1.5))
-                            .border_1()
-                            .border_color(crate::rgb(CLR_LINE))
-                            .rounded(u(4.0))
-                            .child(keycap),
-                    )
+                d.child(div().flex_1().min_w_0().truncate().text_size(u(13.0)).child("Search"))
+                    .child(crate::kbd_chip(keycap))
             })
             .on_click(cx.listener(|view, _, window, cx| view.show_cmd_palette(window, cx)))
             .into_any_element()
@@ -318,21 +312,60 @@ impl Root {
 
         let browsing = showing_tab && self.tab == Tab::BrowseView;
         let current_src = self.browse.read(cx).source_id().map(str::to_string);
+        let current_novel = self.browse.read(cx).active_novel_id().map(str::to_string);
         let all_ids: Vec<String> = sources.iter().map(|s| s.id.clone()).collect();
 
-        let source_rows: Vec<_> = sources
+        let novel_compat = crate::services::novel_addon::is_installed();
+        let installed_novels = if novel_compat {
+            self.installed_novel_plugins.clone()
+        } else {
+            Vec::new()
+        };
+        let mut domain_to_novel: std::collections::HashMap<String, crate::services::novel_addon::NovelPluginInfo> =
+            std::collections::HashMap::new();
+        for p in &installed_novels {
+            let dom = crate::services::novel_addon::normalize_domain(&p.site);
+            if !dom.is_empty() {
+                domain_to_novel.entry(dom).or_insert_with(|| p.clone());
+            }
+        }
+        let mut matched_novel_ids = std::collections::HashSet::<String>::new();
+
+        let mut source_rows: Vec<gpui::AnyElement> = sources
             .into_iter()
             .zip(rendered_icons)
             .map(|(src, icon)| {
-                let active = browsing && current_src.as_deref() == Some(src.id.as_str());
+                let dom = crate::services::novel_addon::normalize_domain(&src.base_url);
+                let paired_novel = if !dom.is_empty() {
+                    domain_to_novel.get(&dom).cloned()
+                } else {
+                    None
+                };
+                if let Some(ref p) = paired_novel {
+                    matched_novel_ids.insert(p.id.clone());
+                }
+
+                let active = browsing
+                    && current_novel.is_none()
+                    && current_src.as_deref() == Some(src.id.as_str());
                 let badge = source_badge(icon, active, collapsed);
-                let title = if src.lang.is_empty() || src.lang == "all" || src.lang == "en" {
+                let base_title = if src.lang.is_empty() || src.lang == "all" || src.lang == "en" {
                     src.name.clone()
                 } else {
                     format!("{} · {}", src.name, src.lang)
                 };
+                let title = if paired_novel.is_some() {
+                    // Both manga & novel installed on this domain → plain source name
+                    base_title
+                } else if novel_compat {
+                    // Manga-only source while novel compatibility is enabled
+                    format!("{base_title} | Manga")
+                } else {
+                    base_title
+                };
                 let label: SharedString = title.into();
                 let click_id = src.id.clone();
+                let click_paired = paired_novel;
                 let drag_id = src.id.clone();
                 let drop_id = src.id.clone();
                 let hover_id = src.id.clone();
@@ -376,10 +409,54 @@ impl Root {
                 }))
                 .on_click(cx.listener(move |view, _, window, cx| {
                     view.show(Tab::BrowseView, window, cx);
-                    view.browse.update(cx, |b, cx| b.select(&click_id, cx));
+                    let paired = click_paired.clone();
+                    view.browse
+                        .update(cx, |b, cx| b.select_paired(&click_id, paired, cx));
                 }))
+                .into_any_element()
             })
             .collect();
+
+        // Append standalone novel sources (those without a matching manga domain) as "<Name> | Novel"
+        let standalone_novels: Vec<_> = installed_novels
+            .into_iter()
+            .filter(|p| !matched_novel_ids.contains(&p.id))
+            .collect();
+        let novel_icons: Vec<_> = standalone_novels
+            .iter()
+            .map(|p| {
+                let url = (!p.icon_url.is_empty()).then_some(p.icon_url.as_str());
+                self.icons.get(
+                    &self.cache,
+                    Some(crate::covers::CoverSource::Icon),
+                    url,
+                    |root: &mut Root| &mut root.icons,
+                    cx,
+                )
+            })
+            .collect();
+        for (plugin, icon) in standalone_novels.into_iter().zip(novel_icons) {
+            let active = browsing && current_novel.as_deref() == Some(plugin.id.as_str());
+            let badge = source_badge(icon, active, collapsed);
+            let label: SharedString = format!("{} | Novel", plugin.name).into();
+            let click_plugin = plugin.clone();
+            source_rows.push(
+                rail_row(
+                    SharedString::from(format!("side-novel-{}", plugin.id)),
+                    badge,
+                    label,
+                    active,
+                    collapsed,
+                )
+                .on_click(cx.listener(move |view, _, window, cx| {
+                    view.show(Tab::BrowseView, window, cx);
+                    let p = click_plugin.clone();
+                    view.browse
+                        .update(cx, |b, cx| b.open_novel_source(p, None, cx));
+                }))
+                .into_any_element(),
+            );
+        }
 
         let sync_badge = match &self.store.read(cx).sync_status {
             SyncState::Idle => None,
@@ -409,7 +486,7 @@ impl Root {
             .ml(u(SHELL_GAP))
             .rounded(u(SHELL_RADIUS))
             .border_1()
-            .border_color(crate::rgb(CLR_LINE))
+            .border_color(crate::rgb(CLR_RULE))
             .bg(crate::rgb(CLR_SURFACE))
             .flex()
             .flex_col()
@@ -427,7 +504,8 @@ impl Root {
                     .child(nav_item(Tab::LibraryView, "icons/home.svg", "Home", cx))
                     .child(nav_item(Tab::Library, "icons/library.svg", "Library", cx))
                     .child(nav_item(Tab::Updates, "icons/new-chapters.svg", "Feed", cx))
-                    .child(nav_item(Tab::DiscoverView, "icons/compass.svg", "Explore", cx)),
+                    .child(nav_item(Tab::DiscoverView, "icons/compass.svg", "Explore", cx))
+                    .child(nav_item(Tab::Stats, "icons/sliders.svg", "Stats", cx)),
             )
             .when(source_rows.is_empty(), |d| {
                 d.child(div().flex_1())
@@ -495,8 +573,8 @@ impl Root {
             }))
             .with_animation(
                 ("sidebar-grace", self.sidebar_moves),
-                Animation::new(std::time::Duration::from_millis(260))
-                    .with_easing(crate::ease_out_expo),
+                Animation::new(std::time::Duration::from_millis(250))
+                    .with_easing(crate::spring_gentle),
                 move |d, t| {
                     let width = from_w + (end_w - from_w) * t;
                     update_rail_width(width);

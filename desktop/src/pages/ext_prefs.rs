@@ -341,10 +341,10 @@ impl Render for ExtPrefsSheet {
             .bottom_0()
             .w(u(460.0))
             .rounded_l(u(R_LG))
-            .bg(crate::rgb(CLR_SURFACE))
+            .bg(crate::surface_elevated())
             .border_l_1()
             .border_color(crate::rgb(CLR_LINE))
-            .shadow_lg()
+            .shadow(crate::shadow_floating())
             .flex()
             .flex_col()
             .child(

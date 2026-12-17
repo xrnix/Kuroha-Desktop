@@ -3,7 +3,7 @@
 mod segmented_ctrl {
 //! Animated segmented pill control with sliding active highlight.
 
-use crate::{CLR_BG, CLR_LINE, CLR_MUTED, CLR_SURFACE, CLR_TEXT, u};
+use crate::{CLR_BG, CLR_MUTED, CLR_RULE, CLR_SURFACE, CLR_TEXT, u};
 use gpui::{
     Animation, AnimationExt, App, FontWeight, InteractiveElement, IntoElement, ParentElement,
     SharedString, StatefulInteractiveElement, Styled, Window, div, prelude::FluentBuilder, px,
@@ -61,6 +61,35 @@ impl SegmentControl {
         id: &'static str,
         on_pick: impl Fn(&usize, &mut Window, &mut App) + 'static,
     ) -> impl IntoElement {
+        self.render_sized(id, 32.0, 16.0, 13.5, 4.5, false, on_pick)
+    }
+
+    pub fn render_fill(
+        &self,
+        id: &'static str,
+        on_pick: impl Fn(&usize, &mut Window, &mut App) + 'static,
+    ) -> impl IntoElement {
+        self.render_sized(id, 36.0, 16.0, 13.5, 4.5, true, on_pick)
+    }
+
+    pub fn render_compact(
+        &self,
+        id: &'static str,
+        on_pick: impl Fn(&usize, &mut Window, &mut App) + 'static,
+    ) -> impl IntoElement {
+        self.render_sized(id, 26.0, 10.5, 11.5, 3.0, false, on_pick)
+    }
+
+    fn render_sized(
+        &self,
+        id: &'static str,
+        btn_h: f32,
+        btn_px: f32,
+        font_sz: f32,
+        pad: f32,
+        fill_width: bool,
+        on_pick: impl Fn(&usize, &mut Window, &mut App) + 'static,
+    ) -> impl IntoElement {
         let on_pick = Rc::new(on_pick);
         let rects = self.measured_rects.borrow().clone();
         let ready = rects.len() == self.options.len();
@@ -74,10 +103,10 @@ impl SegmentControl {
                 .bottom_0()
                 .rounded_full()
                 .bg(crate::rgb(CLR_TEXT))
-                .shadow_sm()
+                .shadow(crate::shadow_card())
                 .with_animation(
                     SharedString::from(format!("{id}-slide-{}", self.epoch)),
-                    Animation::new(Duration::from_millis(200)).with_easing(gpui::ease_out_quint()),
+                    Animation::new(Duration::from_millis(260)).with_easing(crate::spring_snappy),
                     move |d, t| {
                         d.left(px(origin.0 + (dest.0 - origin.0) * t))
                             .w(px(origin.1 + (dest.1 - origin.1) * t))
@@ -101,13 +130,15 @@ impl SegmentControl {
             let cb = on_pick.clone();
             let base = div()
                 .id(SharedString::from(format!("{id}-option-{ix}")))
-                .h(u(32.0))
-                .px(u(16.0))
+                .h(u(btn_h))
+                .px(u(btn_px))
                 .rounded_full()
                 .flex()
                 .items_center()
-                .flex_none()
-                .text_size(u(13.5))
+                .justify_center()
+                .when(fill_width, |d| d.flex_1())
+                .when(!fill_width, |d| d.flex_none())
+                .text_size(u(font_sz))
                 .cursor_pointer()
                 .when(active, |d| d.font_weight(FontWeight::SEMIBOLD))
                 .when(!active, |d| d.font_weight(FontWeight::MEDIUM))
@@ -126,12 +157,13 @@ impl SegmentControl {
                 (Some(track_fn), Some((x, w))) => base
                     .with_animation(
                         SharedString::from(format!("{id}-label-{ix}-{}", self.epoch)),
-                        Animation::new(Duration::from_millis(200))
-                            .with_easing(gpui::ease_out_quint()),
+                        Animation::new(Duration::from_millis(260))
+                            .with_easing(crate::spring_snappy),
                         move |d, t| {
                             let (left, width) = track_fn(t);
                             let mid = x + w * 0.5;
-                            let color = if (mid > left && mid < left + width) || active {
+                            let covered = mid > left && mid < left + width;
+                            let color = if covered || (active && t > 0.65) {
                                 CLR_BG
                             } else {
                                 CLR_MUTED
@@ -148,15 +180,17 @@ impl SegmentControl {
         let has_thumb = thumb.is_some();
 
         div()
-            .flex_none()
-            .p(u(4.5))
+            .when(fill_width, |d| d.w_full())
+            .when(!fill_width, |d| d.flex_none())
+            .p(u(pad))
             .rounded_full()
             .bg(crate::rgb(CLR_SURFACE))
             .border_1()
-            .border_color(crate::rgb(CLR_LINE))
+            .border_color(crate::rgb(CLR_RULE))
             .child(
                 div()
                     .relative()
+                    .when(fill_width, |d| d.w_full())
                     .flex()
                     .gap_1()
                     .children(thumb)
@@ -613,7 +647,7 @@ const ROW_PADDING_X: f32 = 14.0;
 const HEADER_HEIGHT: f32 = 34.0;
 const ARROW_HEIGHT: f32 = 20.0;
 const TRIGGER_PAD_LEFT: f32 = 12.0;
-const CLOSE_ANIM_MS: u64 = 240;
+const CLOSE_ANIM_MS: u64 = 200;
 
 #[derive(Clone, Copy)]
 pub struct WheelPicked(pub usize);
@@ -927,7 +961,7 @@ impl WheelSelect {
             .border_1()
             .border_color(crate::rgb(CLR_LINE))
             .bg(crate::rgb(CLR_SURFACE))
-            .shadow_lg()
+            .shadow(crate::shadow_floating())
             .occlude()
             .overflow_hidden()
             .child(search_row)
@@ -1037,8 +1071,8 @@ impl Render for WheelSelect {
                     .left(u(dx))
                     .with_animation(
                         ("dial-open", seq),
-                        Animation::new(Duration::from_millis(260)).with_easing(ease_out_quint()),
-                        move |d, t| d.opacity(t).left(u(dx - 24.0 * (1.0 - t))),
+                        Animation::new(Duration::from_millis(220)).with_easing(crate::spring_gentle),
+                        move |d, t| d.opacity(t).left(u(dx - 14.0 * (1.0 - t))),
                     )
                     .into_any_element(),
             ),
@@ -1050,8 +1084,8 @@ impl Render for WheelSelect {
                     .left(u(dx))
                     .with_animation(
                         ("dial-close", seq),
-                        Animation::new(Duration::from_millis(CLOSE_ANIM_MS)).with_easing(ease_out_quint()),
-                        move |d, t| d.opacity(1.0 - t).left(u(dx - 24.0 * t)),
+                        Animation::new(Duration::from_millis(CLOSE_ANIM_MS)).with_easing(crate::ease_out_expo),
+                        move |d, t| d.opacity(1.0 - t).left(u(dx - 14.0 * t)),
                     );
                 let ghost = fly.clone().map(|(text, x, y)| {
                     let row_w = self.panel_width - 2.0 * DRAWER_INSET - 2.0 * ROW_PADDING_X;
@@ -1067,7 +1101,7 @@ impl Render for WheelSelect {
                         .child(text)
                         .with_animation(
                             ("dial-fly", seq),
-                            Animation::new(Duration::from_millis(CLOSE_ANIM_MS)).with_easing(ease_out_quint()),
+                            Animation::new(Duration::from_millis(CLOSE_ANIM_MS)).with_easing(crate::spring_snappy),
                             move |d, t| {
                                 d.left(u(x + (TRIGGER_PAD_LEFT - x) * t))
                                     .w(u(row_w + (lw - row_w) * t))

@@ -5,15 +5,20 @@ use crate::covers::{CoverSource, CoverStore};
 use crate::extensions::{self, ExtBundle};
 use crate::images::TextureCache;
 use crate::registry::ExtensionRegistry;
+use crate::services::novel_addon::{self, NovelPluginInfo};
 use crate::store::LibraryStore;
 use crate::{CLR_ACCENT, CLR_ACCENT_FG, CLR_BG, CLR_FAINT, CLR_HOVER, CLR_LINE, CLR_MUTED, CLR_RULE, CLR_SURFACE, CLR_TEXT, ON_ACCENT, u};
 use gpui::{
-    AnyElement, App, AppContext, Context, Entity, FontWeight, InteractiveElement, IntoElement,
-    ListState, ObjectFit, ParentElement, Render, SharedString, StatefulInteractiveElement, Styled,
-    StyledImage, Subscription, Window, div, img, list, prelude::FluentBuilder,
+    AnimationExt, AnyElement, App, AppContext, Context, Entity, EventEmitter, FontWeight, InteractiveElement,
+    IntoElement, ListState, ObjectFit, ParentElement, Render, SharedString,
+    StatefulInteractiveElement, Styled, StyledImage, Subscription, Window, div, img, list,
+    prelude::FluentBuilder,
 };
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::sync::Arc;
+
+pub struct BrowseNovelPlugin(pub String);
+pub struct NovelPluginsChanged(pub Vec<NovelPluginInfo>);
 
 const RAIL_W: f32 = crate::SUB_RAIL_W;
 const RAIL_GAP: f32 = crate::SUB_RAIL_GAP;
@@ -67,6 +72,8 @@ pub struct ExtensionCatalog {
     pub search: Entity<InputField>,
     repo_input: Entity<InputField>,
     active_tab: ExtTab,
+    media_ctrl: SegmentControl,
+    media_novels: bool,
     engine_ctrl: SegmentControl,
     lang_filters: BTreeSet<String>,
     content_filter: ContentFilter,
@@ -77,6 +84,17 @@ pub struct ExtensionCatalog {
     settings_sheet: Option<(Entity<crate::ext_settings::ExtPrefsSheet>, Subscription)>,
     installed_exts: Vec<ExtBundle>,
     available_exts: Vec<ExtBundle>,
+    novel_repos: Vec<String>,
+    novel_installed: Vec<NovelPluginInfo>,
+    novel_available: Vec<NovelPluginInfo>,
+    novel_filtered_installed: Vec<NovelPluginInfo>,
+    novel_filtered_available: Vec<NovelPluginInfo>,
+    novel_busy: HashSet<String>,
+    novel_loading: bool,
+    novel_engine_installing: bool,
+    novel_status: String,
+    novel_browse_list: ListState,
+    novel_installed_list: ListState,
     cols: usize,
     browse_list: ListState,
     installed_list: ListState,
@@ -91,6 +109,9 @@ pub struct ExtensionCatalog {
     _subs: Vec<Subscription>,
 }
 
+impl EventEmitter<BrowseNovelPlugin> for ExtensionCatalog {}
+impl EventEmitter<NovelPluginsChanged> for ExtensionCatalog {}
+
 impl ExtensionCatalog {
     pub fn new(
         registry: Entity<ExtensionRegistry>,
@@ -101,7 +122,7 @@ impl ExtensionCatalog {
         let search = cx.new(|cx| InputField::new("Search extensions…", cx));
         let repo_input = cx.new(|cx| {
             InputField::new(
-                "Paste a repo URL (Kuroha Rust index.json or Mihon index.min.json)",
+                "Paste a repo URL (Kuroha Rust index.json, Mihon index.min.json, or LNReader plugins.min.json)",
                 cx,
             )
         });
@@ -118,13 +139,15 @@ impl ExtensionCatalog {
             cx.subscribe(&repo_input, |this, _, _: &InputSignal, cx| this.submit_repo(cx)),
         ];
 
-        Self {
+        let mut this = Self {
             registry,
             store,
             cache,
             search,
             repo_input,
             active_tab: ExtTab::Browse,
+            media_ctrl: SegmentControl::new(&["Manga", "Novels"], 0),
+            media_novels: false,
             engine_ctrl: SegmentControl::new(&["Kuroha Rust", "Android (JVM)", "Both"], 0),
             lang_filters: BTreeSet::new(),
             content_filter: ContentFilter::default(),
@@ -135,6 +158,17 @@ impl ExtensionCatalog {
             settings_sheet: None,
             installed_exts: Vec::new(),
             available_exts: Vec::new(),
+            novel_repos: Vec::new(),
+            novel_installed: Vec::new(),
+            novel_available: Vec::new(),
+            novel_filtered_installed: Vec::new(),
+            novel_filtered_available: Vec::new(),
+            novel_busy: HashSet::new(),
+            novel_loading: false,
+            novel_engine_installing: false,
+            novel_status: String::new(),
+            novel_browse_list: ListState::new(0, gpui::ListAlignment::Top, gpui::px(800.0)),
+            novel_installed_list: ListState::new(0, gpui::ListAlignment::Top, gpui::px(600.0)),
             cols: 2,
             browse_list: ListState::new(0, gpui::ListAlignment::Top, gpui::px(800.0)),
             installed_list: ListState::new(0, gpui::ListAlignment::Top, gpui::px(600.0)),
@@ -147,7 +181,9 @@ impl ExtensionCatalog {
             known_pkgs: HashSet::new(),
             lang_counts: Vec::new(),
             _subs: subs,
-        }
+        };
+        this.refresh_novel_catalog(cx);
+        this
     }
 
     fn active_filter_count(&self) -> usize {
@@ -169,21 +205,61 @@ impl ExtensionCatalog {
         self.repo_err = None;
         cx.notify();
 
+        enum RepoOutcome {
+            Rust(extensions::ExtRepo),
+            Mihon(extensions::ExtRepo),
+            LnReader { url: String, count: usize },
+        }
+
         cx.spawn(async move |this, cx| {
             let url_clone = raw_url.clone();
-            let res: Result<(extensions::ExtRepo, bool), String> = cx
+            let res: Result<RepoOutcome, String> = cx
                 .background_executor()
                 .spawn(async move {
+                    let lower = url_clone.to_ascii_lowercase();
+                    let looks_lnreader = lower.contains("plugins.min.json")
+                        || lower.contains("lnreader");
+
+                    if looks_lnreader {
+                        if !novel_addon::is_installed() {
+                            return Err(
+                                "Novel Engine not installed yet — click 'Install Novel Engine' in the Novels tab or Settings → Novels first."
+                                    .into(),
+                            );
+                        }
+                        let plugins = novel_addon::fetch_repo_plugins(&url_clone)?;
+                        let count = plugins.len();
+                        novel_addon::add_repo_url(&url_clone)?;
+                        return Ok(RepoOutcome::LnReader {
+                            url: url_clone,
+                            count,
+                        });
+                    }
+
                     match crate::services::rust_sources::probe_signed_repo(&url_clone) {
-                        Ok(Some((name, _brands))) => Ok((
-                            extensions::ExtRepo {
-                                url: url_clone,
-                                name,
-                                key: crate::services::rust_sources::RUST_REPO_KEY.to_string(),
-                            },
-                            true,
-                        )),
-                        Ok(None) => extensions::register_repo(&url_clone).map(|r| (r, false)),
+                        Ok(Some((name, _brands))) => Ok(RepoOutcome::Rust(extensions::ExtRepo {
+                            url: url_clone,
+                            name,
+                            key: crate::services::rust_sources::RUST_REPO_KEY.to_string(),
+                        })),
+                        Ok(None) => match extensions::register_repo(&url_clone) {
+                            Ok(r) => Ok(RepoOutcome::Mihon(r)),
+                            Err(mihon_err) => {
+                                // Fallback: try LNReader v3 plugins.min.json if the Novel Engine is installed.
+                                if novel_addon::is_installed()
+                                    && let Ok(plugins) = novel_addon::fetch_repo_plugins(&url_clone)
+                                    && !plugins.is_empty()
+                                {
+                                    let count = plugins.len();
+                                    let _ = novel_addon::add_repo_url(&url_clone);
+                                    return Ok(RepoOutcome::LnReader {
+                                        url: url_clone,
+                                        count,
+                                    });
+                                }
+                                Err(mihon_err)
+                            }
+                        },
                         Err(e) => Err(e),
                     }
                 })
@@ -191,49 +267,55 @@ impl ExtensionCatalog {
             let _ = this.update(cx, |this, cx| {
                 this.adding_repo = false;
                 match res {
-                    Ok((repo, is_rust)) => {
+                    Ok(RepoOutcome::Rust(repo)) => {
                         let repo_url = repo.url.clone();
-                        if is_rust {
-                            // Replace any previous Kuroha Rust repo entry so there's one active catalog.
-                            let prev_rust_urls: Vec<String> = this
-                                .store
-                                .read(cx)
-                                .repos()
-                                .iter()
-                                .filter(|r| r.key == crate::services::rust_sources::RUST_REPO_KEY)
-                                .map(|r| r.url.clone())
-                                .collect();
-                            this.store.update(cx, |s, cx| {
-                                for old in prev_rust_urls {
-                                    s.unregister_repo(&old, cx);
+                        let prev_rust_urls: Vec<String> = this
+                            .store
+                            .read(cx)
+                            .repos()
+                            .iter()
+                            .filter(|r| r.key == crate::services::rust_sources::RUST_REPO_KEY)
+                            .map(|r| r.url.clone())
+                            .collect();
+                        this.store.update(cx, |s, cx| {
+                            for old in prev_rust_urls {
+                                s.unregister_repo(&old, cx);
+                            }
+                            s.register_repo(repo, cx);
+                            s.mutate_prefs(cx, |p| {
+                                p.rust_sources_url = repo_url;
+                                if p.source_engine == crate::store::SourceEngineMode::JvmOnly {
+                                    p.source_engine = crate::store::SourceEngineMode::Both;
                                 }
-                                s.register_repo(repo, cx);
-                                s.mutate_prefs(cx, |p| {
-                                    p.rust_sources_url = repo_url;
-                                    if p.source_engine == crate::store::SourceEngineMode::JvmOnly {
-                                        p.source_engine = crate::store::SourceEngineMode::Both;
-                                    }
-                                });
                             });
-                            let mode = this.store.read(cx).prefs().source_engine;
-                            this.registry.update(cx, |r, cx| {
-                                r.apply_engine_mode(mode, cx);
-                                r.refresh_rust_catalog(cx);
-                            });
-                        } else {
-                            this.store.update(cx, |s, cx| {
-                                s.register_repo(repo, cx);
-                                s.mutate_prefs(cx, |p| {
-                                    if p.source_engine == crate::store::SourceEngineMode::RustOnly {
-                                        p.source_engine = crate::store::SourceEngineMode::Both;
-                                    }
-                                });
-                            });
-                            let mode = this.store.read(cx).prefs().source_engine;
-                            this.registry.update(cx, |r, cx| r.apply_engine_mode(mode, cx));
-                            this.reload_repos(cx);
-                        }
+                        });
+                        let mode = this.store.read(cx).prefs().source_engine;
+                        this.registry.update(cx, |r, cx| {
+                            r.apply_engine_mode(mode, cx);
+                            r.refresh_rust_catalog(cx);
+                        });
                         this.repo_input.update(cx, |i, _| i.text.clear());
+                    }
+                    Ok(RepoOutcome::Mihon(repo)) => {
+                        this.store.update(cx, |s, cx| {
+                            s.register_repo(repo, cx);
+                            s.mutate_prefs(cx, |p| {
+                                if p.source_engine == crate::store::SourceEngineMode::RustOnly {
+                                    p.source_engine = crate::store::SourceEngineMode::Both;
+                                }
+                            });
+                        });
+                        let mode = this.store.read(cx).prefs().source_engine;
+                        this.registry.update(cx, |r, cx| r.apply_engine_mode(mode, cx));
+                        this.reload_repos(cx);
+                        this.repo_input.update(cx, |i, _| i.text.clear());
+                    }
+                    Ok(RepoOutcome::LnReader { count, .. }) => {
+                        this.novel_status = format!("Added LNReader repository ({count} novel plugins)");
+                        this.media_novels = true;
+                        this.media_ctrl.pick(1);
+                        this.repo_input.update(cx, |i, _| i.text.clear());
+                        this.refresh_novel_catalog(cx);
                     }
                     Err(err) => this.repo_err = Some(err),
                 }
@@ -241,6 +323,393 @@ impl ExtensionCatalog {
             });
         })
         .detach();
+    }
+
+    fn refresh_novel_catalog(&mut self, cx: &mut Context<Self>) {
+        if !novel_addon::is_installed() {
+            self.novel_repos.clear();
+            self.novel_installed.clear();
+            self.novel_available.clear();
+            self.novel_loading = false;
+            return;
+        }
+        self.novel_loading = true;
+        cx.notify();
+        cx.spawn(async move |this, cx| {
+            let res: Result<(Vec<String>, Vec<NovelPluginInfo>, Vec<NovelPluginInfo>), String> = cx
+                .background_executor()
+                .spawn(async move {
+                    let repos = novel_addon::get_repo_urls().unwrap_or_default();
+                    let installed = novel_addon::get_installed_plugins().unwrap_or_default();
+                    let mut all_avail: Vec<NovelPluginInfo> = Vec::new();
+                    let mut seen: HashSet<String> = HashSet::new();
+                    for url in &repos {
+                        if let Ok(list) = novel_addon::fetch_repo_plugins(url) {
+                            for p in list {
+                                if seen.insert(p.id.clone()) {
+                                    all_avail.push(p);
+                                }
+                            }
+                        }
+                    }
+                    all_avail.sort_by(|a, b| a.name.to_lowercase().cmp(&b.name.to_lowercase()));
+                    Ok((repos, installed, all_avail))
+                })
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                this.novel_loading = false;
+                if let Ok((repos, installed, avail)) = res {
+                    this.novel_repos = repos;
+                    this.novel_installed = installed.clone();
+                    this.novel_available = avail;
+                    cx.emit(NovelPluginsChanged(installed));
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn install_novel_engine(&mut self, cx: &mut Context<Self>) {
+        if self.novel_engine_installing {
+            return;
+        }
+        self.novel_engine_installing = true;
+        self.novel_status = "Downloading & verifying Novel Engine…".into();
+        cx.notify();
+        cx.spawn(async move |this, cx| {
+            let res = cx
+                .background_executor()
+                .spawn(async { novel_addon::download_and_install() })
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                this.novel_engine_installing = false;
+                match res {
+                    Ok(tag) => {
+                        this.novel_status = format!("Novel Engine {tag} installed.");
+                        this.refresh_novel_catalog(cx);
+                    }
+                    Err(e) => this.novel_status = e,
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn install_novel_plugin(&mut self, plugin: NovelPluginInfo, cx: &mut Context<Self>) {
+        let pid = plugin.id.clone();
+        if self.novel_busy.contains(&pid) {
+            return;
+        }
+        self.novel_busy.insert(pid.clone());
+        self.novel_status.clear();
+        cx.notify();
+        cx.spawn(async move |this, cx| {
+            let res = cx
+                .background_executor()
+                .spawn(async move {
+                    novel_addon::install_plugin(&plugin)?;
+                    novel_addon::get_installed_plugins()
+                })
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                this.novel_busy.remove(&pid);
+                match res {
+                    Ok(installed) => {
+                        this.novel_installed = installed.clone();
+                        cx.emit(NovelPluginsChanged(installed));
+                    }
+                    Err(e) => {
+                        this.novel_status = format!("Failed installing plugin: {e}");
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn uninstall_novel_plugin(&mut self, plugin_id: String, cx: &mut Context<Self>) {
+        if self.novel_busy.contains(&plugin_id) {
+            return;
+        }
+        self.novel_busy.insert(plugin_id.clone());
+        self.novel_status.clear();
+        cx.notify();
+        cx.spawn(async move |this, cx| {
+            let pid_c = plugin_id.clone();
+            let res = cx
+                .background_executor()
+                .spawn(async move {
+                    novel_addon::uninstall_plugin(&pid_c)?;
+                    novel_addon::get_installed_plugins()
+                })
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                this.novel_busy.remove(&plugin_id);
+                match res {
+                    Ok(installed) => {
+                        this.novel_installed = installed.clone();
+                        cx.emit(NovelPluginsChanged(installed));
+                    }
+                    Err(e) => this.novel_status = format!("Failed removing plugin: {e}"),
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn render_novel_icon(&mut self, icon_url: &str, px_size: f32, cx: &mut Context<Self>) -> AnyElement {
+        let badge_url = (!icon_url.is_empty()).then_some(icon_url);
+        let fetched = self.icons.get(
+            &self.cache,
+            Some(CoverSource::Icon),
+            badge_url,
+            |c: &mut ExtensionCatalog| &mut c.icons,
+            cx,
+        );
+        div()
+            .flex_none()
+            .size(u(px_size))
+            .rounded(u(crate::R_MD))
+            .overflow_hidden()
+            .bg(crate::rgb(CLR_BG))
+            .flex()
+            .items_center()
+            .justify_center()
+            .text_color(crate::rgb(CLR_MUTED))
+            .map(|d| match fetched {
+                Some(image) => d.child(img(image).size_full().object_fit(ObjectFit::Cover)),
+                None => d.child(crate::icon("icons/book-open.svg", 16.0)),
+            })
+            .into_any_element()
+    }
+
+    fn render_novel_installed_row(&mut self, idx: usize, cx: &mut Context<Self>) -> AnyElement {
+        let plugin = self.novel_filtered_installed[idx].clone();
+        let icon = self.render_novel_icon(&plugin.icon_url, 44.0, cx);
+        let busy = self.novel_busy.contains(&plugin.id);
+        let pid_browse = plugin.id.clone();
+        let pid_rm = plugin.id.clone();
+        let meta = format!(
+            "{} · v{}",
+            if plugin.lang.is_empty() { "Multi" } else { plugin.lang.as_str() },
+            if plugin.version.is_empty() { "3.0" } else { plugin.version.as_str() }
+        );
+
+        div()
+            .w_full()
+            .pb(u(8.0))
+            .child(
+                div()
+                    .w_full()
+                    .px(u(16.0))
+                    .py(u(12.0))
+                    .rounded(u(crate::R_LG))
+                    .border_1()
+                    .border_color(crate::rgb(CLR_RULE))
+                    .bg(crate::surface_sheen())
+                    .shadow(crate::shadow_card())
+                    .hover(|d| {
+                        d.bg(crate::rgb(CLR_HOVER))
+                            .border_color(crate::rgb(CLR_LINE))
+                            .shadow(crate::shadow_card_hover())
+                    })
+                    .flex()
+                    .items_center()
+                    .gap_4()
+                    .child(icon)
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .flex()
+                            .flex_col()
+                            .gap(u(3.0))
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_baseline()
+                                    .gap_3()
+                                    .child(
+                                        div()
+                                            .text_size(u(15.0))
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(crate::rgb(CLR_TEXT))
+                                            .child(plugin.name),
+                                    )
+                                    .child(
+                                        div()
+                                            .font_family(crate::fonts::mono())
+                                            .text_size(u(11.5))
+                                            .text_color(crate::rgb(CLR_MUTED))
+                                            .child(meta),
+                                    ),
+                            )
+                            .when(!plugin.site.is_empty(), |d| {
+                                d.child(
+                                    div()
+                                        .truncate()
+                                        .font_family(crate::fonts::mono())
+                                        .text_size(u(11.0))
+                                        .text_color(crate::rgb(CLR_FAINT))
+                                        .child(plugin.site),
+                                )
+                            }),
+                    )
+                    .child(
+                        div()
+                            .flex_none()
+                            .flex()
+                            .items_center()
+                            .gap(u(6.0))
+                            .child(
+                                chip_button(
+                                    SharedString::from(format!("nbrowse-{}", plugin.id)),
+                                    "Browse",
+                                    true,
+                                )
+                                .on_click(cx.listener(move |_, _, _, cx| {
+                                    cx.emit(BrowseNovelPlugin(pid_browse.clone()));
+                                })),
+                            )
+                            .child(if busy {
+                                chip_button(
+                                    SharedString::from(format!("nrm-{}", plugin.id)),
+                                    "Removing…",
+                                    false,
+                                )
+                                .opacity(0.6)
+                            } else {
+                                chip_button(
+                                    SharedString::from(format!("nrm-{}", plugin.id)),
+                                    "Remove",
+                                    false,
+                                )
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.uninstall_novel_plugin(pid_rm.clone(), cx);
+                                }))
+                            }),
+                    ),
+            )
+            .into_any_element()
+    }
+
+    fn render_novel_available_card(&mut self, idx: usize, cx: &mut Context<Self>) -> AnyElement {
+        let plugin = self.novel_filtered_available[idx].clone();
+        let icon = self.render_novel_icon(&plugin.icon_url, 42.0, cx);
+        let busy = self.novel_busy.contains(&plugin.id);
+        let id = SharedString::from(format!("nadd-{}", plugin.id));
+
+        let action = if busy {
+            div()
+                .id(id)
+                .h(u(32.0))
+                .px(u(12.0))
+                .rounded(u(crate::R_MD))
+                .bg(crate::rgb(CLR_HOVER))
+                .flex()
+                .items_center()
+                .text_size(u(12.5))
+                .text_color(crate::rgb(CLR_MUTED))
+                .opacity(0.7)
+                .child("Installing…")
+        } else {
+            let target = plugin.clone();
+            div()
+                .id(id)
+                .h(u(32.0))
+                .px(u(14.0))
+                .flex_none()
+                .rounded(u(crate::R_MD))
+                .bg(crate::rgb(CLR_HOVER))
+                .flex()
+                .items_center()
+                .text_size(u(13.0))
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(crate::rgb(CLR_ACCENT_FG))
+                .cursor_pointer()
+                .hover(|s| {
+                    s.bg(crate::rgb(CLR_ACCENT))
+                        .text_color(crate::rgb(ON_ACCENT))
+                })
+                .child("Install")
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    this.install_novel_plugin(target.clone(), cx);
+                }))
+        };
+
+        let meta = format!(
+            "{} · v{}",
+            if plugin.lang.is_empty() { "Multi" } else { plugin.lang.as_str() },
+            if plugin.version.is_empty() { "3.0" } else { plugin.version.as_str() }
+        );
+
+        div()
+            .flex_1()
+            .min_w_0()
+            .p(u(14.0))
+            .flex()
+            .items_center()
+            .gap(u(12.0))
+            .rounded(u(crate::R_LG))
+            .border_1()
+            .border_color(crate::rgb(CLR_RULE))
+            .bg(crate::surface_sheen())
+            .shadow(crate::shadow_card())
+            .hover(|d| {
+                d.bg(crate::rgb(CLR_HOVER))
+                    .border_color(crate::rgb(CLR_LINE))
+                    .shadow(crate::shadow_card_hover())
+            })
+            .child(icon)
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .flex()
+                    .flex_col()
+                    .gap(u(3.0))
+                    .child(
+                        div()
+                            .min_w_0()
+                            .truncate()
+                            .text_size(u(14.5))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(crate::rgb(CLR_TEXT))
+                            .child(plugin.name),
+                    )
+                    .child(
+                        div()
+                            .truncate()
+                            .font_family(crate::fonts::mono())
+                            .text_size(u(11.5))
+                            .text_color(crate::rgb(CLR_MUTED))
+                            .child(meta),
+                    ),
+            )
+            .child(action)
+            .into_any_element()
+    }
+
+    fn render_novel_browse_grid_row(&mut self, row_idx: usize, cx: &mut Context<Self>) -> AnyElement {
+        let start = row_idx * self.cols;
+        let end = ((row_idx + 1) * self.cols).min(self.novel_filtered_available.len());
+        let mut cells: Vec<AnyElement> = (start..end)
+            .map(|i| self.render_novel_available_card(i, cx))
+            .collect();
+        while cells.len() < self.cols {
+            cells.push(div().flex_1().min_w_0().into_any_element());
+        }
+        div()
+            .w_full()
+            .flex()
+            .gap(u(GRID_GAP))
+            .pb(u(GRID_GAP))
+            .children(cells)
+            .into_any_element()
     }
 
     fn reload_repos(&mut self, cx: &mut Context<Self>) {
@@ -402,8 +871,15 @@ impl ExtensionCatalog {
                     .px(u(16.0))
                     .py(u(12.0))
                     .rounded(u(crate::R_LG))
-                    .bg(crate::rgb(CLR_SURFACE))
-                    .hover(|d| d.bg(crate::rgb(CLR_HOVER)))
+                    .border_1()
+                    .border_color(crate::rgb(CLR_RULE))
+                    .bg(crate::surface_sheen())
+                    .shadow(crate::shadow_card())
+                    .hover(|d| {
+                        d.bg(crate::rgb(CLR_HOVER))
+                            .border_color(crate::rgb(CLR_LINE))
+                            .shadow(crate::shadow_card_hover())
+                    })
                     .flex()
                     .items_center()
                     .gap_4()
@@ -514,8 +990,15 @@ impl ExtensionCatalog {
             .items_center()
             .gap(u(12.0))
             .rounded(u(crate::R_LG))
-            .bg(crate::rgb(CLR_SURFACE))
-            .hover(|d| d.bg(crate::rgb(CLR_HOVER)))
+            .border_1()
+            .border_color(crate::rgb(CLR_RULE))
+            .bg(crate::surface_sheen())
+            .shadow(crate::shadow_card())
+            .hover(|d| {
+                d.bg(crate::rgb(CLR_HOVER))
+                    .border_color(crate::rgb(CLR_LINE))
+                    .shadow(crate::shadow_card_hover())
+            })
             .child(icon)
             .child(
                 div()
@@ -664,7 +1147,7 @@ impl ExtensionCatalog {
                 .occlude()
                 .absolute()
                 .inset_0()
-                .bg(crate::rgba((CLR_BG << 8) | 0xA8))
+                .bg(crate::rgba((CLR_BG << 8) | 0xB4))
                 .flex()
                 .items_center()
                 .justify_center()
@@ -685,6 +1168,7 @@ impl ExtensionCatalog {
                         .bg(crate::rgb(CLR_SURFACE))
                         .border_1()
                         .border_color(crate::rgb(CLR_LINE))
+                        .shadow(crate::shadow_floating())
                         .flex()
                         .flex_col()
                         .gap(u(14.0))
@@ -704,7 +1188,14 @@ impl ExtensionCatalog {
                                         .gap(u(2.0))
                                         .child(
                                             div()
-                                                .text_size(u(16.0))
+                                                .font_family(crate::fonts::mono())
+                                                .text_size(u(10.0))
+                                                .text_color(crate::rgb(CLR_MUTED))
+                                                .child("EXTENSIONS"),
+                                        )
+                                        .child(
+                                            div()
+                                                .text_size(u(16.5))
                                                 .font_weight(FontWeight::SEMIBOLD)
                                                 .text_color(crate::rgb(CLR_TEXT))
                                                 .child("Extension Filters"),
@@ -740,6 +1231,8 @@ impl ExtensionCatalog {
                                         .p(u(14.0))
                                         .rounded(u(crate::R_MD))
                                         .bg(crate::rgb(CLR_BG))
+                                        .border_1()
+                                        .border_color(crate::rgb(CLR_RULE))
                                         .flex()
                                         .flex_col()
                                         .gap(u(10.0))
@@ -800,6 +1293,8 @@ impl ExtensionCatalog {
                                         .p(u(14.0))
                                         .rounded(u(crate::R_MD))
                                         .bg(crate::rgb(CLR_BG))
+                                        .border_1()
+                                        .border_color(crate::rgb(CLR_RULE))
                                         .flex()
                                         .flex_col()
                                         .gap(u(10.0))
@@ -841,7 +1336,10 @@ impl ExtensionCatalog {
                                                 .into_any_element()
                                         }),
                                 ),
-                        ),
+                        )
+                        .with_animation("ext-flt-in", crate::modal_anim(), |d, t| {
+                            d.mt(u(14.0 * (1.0 - t))).opacity(t)
+                        }),
                 )
                 .into_any_element(),
         )
@@ -939,7 +1437,7 @@ impl ExtensionCatalog {
                     }),
             );
 
-        let repo_rows: Vec<AnyElement> = repos
+        let mut repo_rows: Vec<AnyElement> = repos
             .into_iter()
             .map(|repo| {
                 let repo_url = repo.url.clone();
@@ -1031,6 +1529,80 @@ impl ExtensionCatalog {
             })
             .collect();
 
+        for (i, nurl) in self.novel_repos.clone().into_iter().enumerate() {
+            let rm_url = nurl.clone();
+            let host = nurl
+                .trim_start_matches("https://")
+                .trim_start_matches("http://")
+                .split('/')
+                .next()
+                .unwrap_or("LNReader Repo")
+                .to_string();
+            repo_rows.push(
+                div()
+                    .p(u(16.0))
+                    .rounded(u(crate::R_LG))
+                    .bg(crate::rgb(CLR_SURFACE))
+                    .flex()
+                    .items_center()
+                    .gap_4()
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .flex()
+                            .flex_col()
+                            .gap(u(3.0))
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_baseline()
+                                    .gap_3()
+                                    .child(
+                                        div()
+                                            .text_size(u(15.0))
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(crate::rgb(CLR_TEXT))
+                                            .child(format!("LNReader Plugins ({host})")),
+                                    )
+                                    .child(
+                                        div()
+                                            .min_w_0()
+                                            .truncate()
+                                            .font_family(crate::fonts::mono())
+                                            .text_size(u(11.5))
+                                            .text_color(crate::rgb(CLR_MUTED))
+                                            .child(nurl),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .font_family(crate::fonts::mono())
+                                    .text_size(u(11.5))
+                                    .text_color(crate::rgb(CLR_FAINT))
+                                    .child("LNReader v3 · Novel Plugins (QuickJS)"),
+                            ),
+                    )
+                    .child(
+                        chip_button(SharedString::from(format!("rm-nrepo-{i}")), "Remove", false)
+                            .on_click(cx.listener(move |_, _, _, cx| {
+                                let target = rm_url.clone();
+                                cx.spawn(async move |weak, cx| {
+                                    let _ = cx
+                                        .background_executor()
+                                        .spawn(async move { novel_addon::remove_repo_url(&target) })
+                                        .await;
+                                    let _ = weak.update(cx, |this, cx| {
+                                        this.refresh_novel_catalog(cx);
+                                    });
+                                })
+                                .detach();
+                            })),
+                    )
+                    .into_any_element(),
+            );
+        }
+
         div()
             .id("repos-scroll")
             .flex_1()
@@ -1078,7 +1650,7 @@ impl ExtensionCatalog {
                                 CLR_MUTED
                             }))
                             .child(self.repo_err.clone().unwrap_or_else(|| {
-                                "Supports both Ed25519-signed Kuroha Rust catalogs (index.json) and Mihon/Keiyoushi repos (index.min.json).".into()
+                                "Supports Kuroha Rust catalogs (index.json), Mihon/Keiyoushi repos (index.min.json), and LNReader v3 novel repos (plugins.min.json).".into()
                             })),
                     ),
             )
@@ -1349,7 +1921,37 @@ impl Render for ExtensionCatalog {
 
         let query = self.search.read(cx).text.trim().to_lowercase();
         self.sync_index_cache(cx);
-        self.rebuild_filtered_lists(query, cx);
+        self.rebuild_filtered_lists(query.clone(), cx);
+
+        // Filter LNReader novel plugins by search query
+        let installed_novel_ids: HashSet<&str> = self
+            .novel_installed
+            .iter()
+            .map(|p| p.id.as_str())
+            .collect();
+        self.novel_filtered_installed = self
+            .novel_installed
+            .iter()
+            .filter(|p| {
+                query.is_empty()
+                    || p.name.to_lowercase().contains(&query)
+                    || p.lang.to_lowercase().contains(&query)
+                    || p.id.to_lowercase().contains(&query)
+            })
+            .cloned()
+            .collect();
+        self.novel_filtered_available = self
+            .novel_available
+            .iter()
+            .filter(|p| !installed_novel_ids.contains(p.id.as_str()))
+            .filter(|p| {
+                query.is_empty()
+                    || p.name.to_lowercase().contains(&query)
+                    || p.lang.to_lowercase().contains(&query)
+                    || p.id.to_lowercase().contains(&query)
+            })
+            .cloned()
+            .collect();
 
         let pane_w = (crate::main_pane_width(window) / crate::ui_scale()
             - 2.0 * crate::PAGE_PAD
@@ -1367,27 +1969,55 @@ impl Render for ExtensionCatalog {
         if self.installed_exts.len() != self.installed_list.item_count() {
             self.installed_list.reset(self.installed_exts.len());
         }
+        let novel_browse_rows = self.novel_filtered_available.len().div_ceil(self.cols);
+        if novel_browse_rows != self.novel_browse_list.item_count() {
+            self.novel_browse_list.reset(novel_browse_rows);
+        }
+        if self.novel_filtered_installed.len() != self.novel_installed_list.item_count() {
+            self.novel_installed_list
+                .reset(self.novel_filtered_installed.len());
+        }
 
         let repo_count = self.store.read(cx).repos().len();
-        let subtitle = match repo_count {
-            0 => format!("{} installed · 0 repositories", self.installed_exts.len()),
-            1 => format!(
-                "{} installed · {} in 1 repository",
-                self.installed_exts.len(),
-                self.index_total
-            ),
-            n => format!(
-                "{} installed · {} across {n} repositories",
-                self.installed_exts.len(),
-                self.index_total
-            ),
+        let total_repo_count = repo_count + self.novel_repos.len();
+        let subtitle = if self.media_novels {
+            format!(
+                "{} novel plugins installed · {} available across {} novel repos",
+                self.novel_installed.len(),
+                self.novel_available.len(),
+                self.novel_repos.len()
+            )
+        } else {
+            match repo_count {
+                0 => format!("{} installed · 0 repositories", self.installed_exts.len()),
+                1 => format!(
+                    "{} installed · {} in 1 repository",
+                    self.installed_exts.len(),
+                    self.index_total
+                ),
+                n => format!(
+                    "{} installed · {} across {n} repositories",
+                    self.installed_exts.len(),
+                    self.index_total
+                ),
+            }
         };
 
         let filter_count = self.active_filter_count();
+        let installed_badge = if self.media_novels {
+            self.novel_filtered_installed.len()
+        } else {
+            self.installed_exts.len()
+        };
+        let browse_badge = if self.media_novels {
+            self.novel_filtered_available.len()
+        } else {
+            self.available_exts.len()
+        };
         let rail_items: [(ExtTab, &'static str, &'static str, Option<usize>); 3] = [
-            (ExtTab::Installed, "icons/package-check.svg", "Installed", Some(self.installed_exts.len())),
-            (ExtTab::Browse, "icons/compass.svg", "Browse", Some(self.available_exts.len())),
-            (ExtTab::Repos, "icons/server.svg", "Repositories", Some(repo_count)),
+            (ExtTab::Installed, "icons/package-check.svg", "Installed", Some(installed_badge)),
+            (ExtTab::Browse, "icons/compass.svg", "Browse", Some(browse_badge)),
+            (ExtTab::Repos, "icons/server.svg", "Repositories", Some(total_repo_count)),
         ];
 
         let nav_rail = div()
@@ -1480,9 +2110,137 @@ impl Render for ExtensionCatalog {
             });
 
         let entity = cx.entity();
+        self.media_ctrl.pick(usize::from(self.media_novels));
+        let media_bar = div()
+            .w_full()
+            .pb(u(12.0))
+            .flex()
+            .items_center()
+            .justify_between()
+            .gap(u(12.0))
+            .child(self.media_ctrl.render(
+                "ext-media-pill",
+                cx.listener(|this, &ix, _, cx| {
+                    this.media_novels = ix == 1;
+                    this.media_ctrl.pick(ix);
+                    if this.media_novels && this.novel_available.is_empty() && !this.novel_loading {
+                        this.refresh_novel_catalog(cx);
+                    }
+                    cx.notify();
+                }),
+            ))
+            .when(self.media_novels, |d| {
+                d.child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(u(8.0))
+                        .when(!self.novel_status.is_empty(), |row| {
+                            row.child(
+                                div()
+                                    .font_family(crate::fonts::mono())
+                                    .text_size(u(11.5))
+                                    .text_color(crate::rgb(CLR_ACCENT_FG))
+                                    .child(self.novel_status.clone()),
+                            )
+                        })
+                        .when(novel_addon::is_installed(), |row| {
+                            row.child(
+                                chip_button(
+                                    "novel-ext-refresh",
+                                    if self.novel_loading { "Refreshing…" } else { "Refresh" },
+                                    false,
+                                )
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.refresh_novel_catalog(cx);
+                                })),
+                            )
+                        }),
+                )
+            });
+
+        let novel_engine_missing_card = |cx: &mut Context<Self>, installing: bool| {
+            div()
+                .p(u(28.0))
+                .rounded(u(crate::R_LG))
+                .bg(crate::rgb(CLR_SURFACE))
+                .flex()
+                .flex_col()
+                .items_start()
+                .gap(u(12.0))
+                .child(
+                    div()
+                        .text_size(u(15.0))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(crate::rgb(CLR_TEXT))
+                        .child("Novel Engine Not Installed"),
+                )
+                .child(
+                    div()
+                        .text_size(u(13.0))
+                        .text_color(crate::rgb(CLR_MUTED))
+                        .child("Install the lightweight Rust + QuickJS Novel Engine once to run LNReader v3 web novel plugins and read local EPUBs."),
+                )
+                .child(if installing {
+                    chip_button("ext-install-novel-eng", "Installing…", false).opacity(0.6)
+                } else {
+                    chip_button("ext-install-novel-eng", "Install Novel Engine", true)
+                        .on_click(cx.listener(|this, _, _, cx| this.install_novel_engine(cx)))
+                })
+                .into_any_element()
+        };
+
         let main_pane: AnyElement = match self.active_tab {
             ExtTab::Installed => {
-                if self.installed_exts.is_empty() {
+                let body: AnyElement = if self.media_novels {
+                    if !novel_addon::is_installed() {
+                        novel_engine_missing_card(cx, self.novel_engine_installing)
+                    } else if self.novel_filtered_installed.is_empty() {
+                        div()
+                            .flex_1()
+                            .p(u(32.0))
+                            .rounded(u(crate::R_LG))
+                            .bg(crate::rgb(CLR_SURFACE))
+                            .flex()
+                            .flex_col()
+                            .items_start()
+                            .gap(u(12.0))
+                            .child(
+                                div()
+                                    .text_size(u(15.0))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(crate::rgb(CLR_TEXT))
+                                    .child("No novel extensions installed"),
+                            )
+                            .child(
+                                div()
+                                    .text_size(u(13.0))
+                                    .text_color(crate::rgb(CLR_MUTED))
+                                    .child("Add an LNReader v3 repository in Repositories, then install novel plugins from Browse."),
+                            )
+                            .child(
+                                chip_button("empty-novel-go-browse", "Browse novel plugins", true)
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.active_tab = ExtTab::Browse;
+                                        cx.notify();
+                                    })),
+                            )
+                            .into_any_element()
+                    } else {
+                        div()
+                            .flex_1()
+                            .min_h_0()
+                            .child(
+                                list(self.novel_installed_list.clone(), move |ix, _, cx| {
+                                    entity.update(cx, |this, cx| {
+                                        this.render_novel_installed_row(ix, cx)
+                                    })
+                                })
+                                .size_full(),
+                            )
+                            .into_any_element()
+                    }
+                } else if self.installed_exts.is_empty() {
                     div()
                         .flex_1()
                         .p(u(32.0))
@@ -1525,11 +2283,80 @@ impl Render for ExtensionCatalog {
                             .size_full(),
                         )
                         .into_any_element()
-                }
+                };
+
+                div()
+                    .flex_1()
+                    .min_h_0()
+                    .flex()
+                    .flex_col()
+                    .child(media_bar)
+                    .child(body)
+                    .into_any_element()
             }
             ExtTab::Browse => {
-                let active_bar = self.render_active_filter_bar(cx);
-                let body: AnyElement = if self.available_exts.is_empty() {
+                let active_bar = if self.media_novels {
+                    None
+                } else {
+                    self.render_active_filter_bar(cx)
+                };
+                let body: AnyElement = if self.media_novels {
+                    if !novel_addon::is_installed() {
+                        novel_engine_missing_card(cx, self.novel_engine_installing)
+                    } else if self.novel_loading && self.novel_available.is_empty() {
+                        div()
+                            .p(u(28.0))
+                            .rounded(u(crate::R_LG))
+                            .bg(crate::rgb(CLR_SURFACE))
+                            .text_size(u(14.0))
+                            .text_color(crate::rgb(CLR_MUTED))
+                            .child("Loading LNReader novel plugins…")
+                            .into_any_element()
+                    } else if self.novel_filtered_available.is_empty() {
+                        let empty_msg = if self.novel_repos.is_empty() {
+                            "Paste an LNReader v3 repository URL (plugins.min.json) in the Repositories tab to browse novel extensions."
+                        } else {
+                            "No novel extensions match your search."
+                        };
+                        div()
+                            .p(u(28.0))
+                            .rounded(u(crate::R_LG))
+                            .bg(crate::rgb(CLR_SURFACE))
+                            .flex()
+                            .flex_col()
+                            .items_start()
+                            .gap(u(12.0))
+                            .child(
+                                div()
+                                    .text_size(u(14.0))
+                                    .text_color(crate::rgb(CLR_MUTED))
+                                    .child(empty_msg),
+                            )
+                            .when(self.novel_repos.is_empty(), |d| {
+                                d.child(
+                                    chip_button("empty-novel-go-repos", "Open Repositories", true)
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.active_tab = ExtTab::Repos;
+                                            cx.notify();
+                                        })),
+                                )
+                            })
+                            .into_any_element()
+                    } else {
+                        div()
+                            .flex_1()
+                            .min_h_0()
+                            .child(
+                                list(self.novel_browse_list.clone(), move |ix, _, cx| {
+                                    entity.update(cx, |this, cx| {
+                                        this.render_novel_browse_grid_row(ix, cx)
+                                    })
+                                })
+                                .size_full(),
+                            )
+                            .into_any_element()
+                    }
+                } else if self.available_exts.is_empty() {
                     let empty_msg = if repo_count == 0 {
                         "Add a repository in the Repositories tab to browse extensions."
                     } else {
@@ -1584,6 +2411,7 @@ impl Render for ExtensionCatalog {
                     .min_h_0()
                     .flex()
                     .flex_col()
+                    .child(media_bar)
                     .children(active_bar)
                     .child(body)
                     .into_any_element()

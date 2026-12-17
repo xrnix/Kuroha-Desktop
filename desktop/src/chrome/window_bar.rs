@@ -1,6 +1,6 @@
 //! Custom window decorations, resize hit-testing, and caption controls.
 
-use crate::{CLR_BG, DANGER, CLR_HOVER, CLR_LINE, CLR_MUTED, CLR_SURFACE, CLR_TEXT, R_LG, R_SM};
+use crate::{CLR_BG, DANGER, CLR_HOVER, CLR_LINE, CLR_MUTED, CLR_RULE, CLR_SURFACE, CLR_TEXT, R_LG, R_SM};
 use gpui::{
     AnyElement, Bounds, BoxShadow, CursorStyle, Decorations, Div, HitboxBehavior, Hsla,
     InteractiveElement, IntoElement, MouseButton, ParentElement, Pixels, Point, ResizeEdge, Size,
@@ -66,6 +66,7 @@ pub fn controls(window: &Window) -> Option<AnyElement> {
             .window_control_area(role)
             .group(id)
             .hover(move |style| style.bg(hover_bg))
+            .active(|style| style.opacity(0.76))
             .child(
                 gpui::svg()
                     .path(icon_path)
@@ -92,7 +93,10 @@ pub fn controls(window: &Window) -> Option<AnyElement> {
             .h(crate::u(32.0))
             .px(crate::u(5.0))
             .rounded_bl(crate::u(R_LG))
-            .bg(crate::rgb(CLR_SURFACE))
+            .bg(crate::surface_sheen())
+            .border_b_1()
+            .border_l_1()
+            .border_color(crate::rgb(CLR_RULE))
             .flex()
             .items_center()
             .gap(crate::u(2.0))

@@ -7,8 +7,8 @@
 //! other.
 
 use crate::store::{
-    LibraryEntry, ReadCursor, SHELF_FLAG_AUTO_DOWNLOAD, SHELF_FLAG_HIDDEN,
-    SHELF_FLAG_SKIP_UPDATES, ShelfCategory, TrackerLink, epoch_ms,
+    AppPrefs, LibraryEntry, NOVEL_SOURCE_PREFIX, ReadCursor, SHELF_FLAG_AUTO_DOWNLOAD,
+    SHELF_FLAG_HIDDEN, SHELF_FLAG_SKIP_UPDATES, ShelfCategory, TrackerLink, epoch_ms,
 };
 use flate2::Compression;
 use flate2::read::GzDecoder;
@@ -123,6 +123,14 @@ pub struct Replica {
     pub sandboxed_extensions: Option<bool>,
     #[serde(default)]
     pub hidden_images: Vec<RHiddenImage>,
+    #[serde(default)]
+    pub novel_bookmarks: Vec<RNovelBookmark>,
+    #[serde(default)]
+    pub novel_highlights: Vec<RNovelHighlight>,
+    #[serde(default)]
+    pub novel_reader_prefs: Option<RNovelReaderPrefs>,
+    #[serde(default)]
+    pub installed_novel_plugins: Vec<RInstalledNovelPlugin>,
 }
 
 fn default_schema() -> i32 {
@@ -449,6 +457,358 @@ pub struct RHiddenImage {
     pub removes_rows: Option<bool>,
 }
 
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
+pub struct RNovelBookmark {
+    #[serde(default)]
+    pub id: String,
+    #[serde(default)]
+    pub book_title: String,
+    #[serde(default)]
+    pub chapter_index: i32,
+    #[serde(default)]
+    pub chapter_title: String,
+    #[serde(default)]
+    pub block_index: i32,
+    #[serde(default)]
+    pub excerpt: String,
+    #[serde(default)]
+    pub created_at: i64,
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
+pub struct RNovelHighlight {
+    #[serde(default)]
+    pub id: String,
+    #[serde(default)]
+    pub book_title: String,
+    #[serde(default)]
+    pub chapter_index: i32,
+    #[serde(default)]
+    pub chapter_title: String,
+    #[serde(default)]
+    pub block_index: i32,
+    #[serde(default)]
+    pub excerpt: String,
+    #[serde(default)]
+    pub note: Option<String>,
+    #[serde(default)]
+    pub color_key: Option<String>,
+    #[serde(default)]
+    pub created_at: i64,
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
+pub struct RNovelReaderPrefs {
+    #[serde(default)]
+    pub font_size_sp: f32,
+    #[serde(default)]
+    pub line_height_multiplier: f32,
+    #[serde(default)]
+    pub paragraph_spacing_dp: f32,
+    #[serde(default)]
+    pub horizontal_padding_dp: f32,
+    #[serde(default)]
+    pub vertical_padding_dp: f32,
+    #[serde(default)]
+    pub paragraph_indent_dp: f32,
+    #[serde(default)]
+    pub font_family: String,
+    #[serde(default)]
+    pub theme: String,
+    #[serde(default)]
+    pub custom_bg_argb: Option<i64>,
+    #[serde(default)]
+    pub custom_text_argb: Option<i64>,
+    #[serde(default)]
+    pub text_align: String,
+    #[serde(default)]
+    pub is_rtl: bool,
+    #[serde(default)]
+    pub bionic_reading: bool,
+    #[serde(default)]
+    pub paged_mode: bool,
+    #[serde(default)]
+    pub paged_tap_gestures: bool,
+    #[serde(default)]
+    pub chapter_divider: bool,
+    #[serde(default)]
+    pub keep_screen_on: bool,
+    #[serde(default)]
+    pub volume_key_nav: bool,
+    #[serde(default)]
+    pub show_info_bar: bool,
+    #[serde(default)]
+    pub auto_scroll_speed: f32,
+    #[serde(default)]
+    pub tts_speed: f32,
+    #[serde(default)]
+    pub tts_pitch: f32,
+    #[serde(default)]
+    pub tts_language_tag: Option<String>,
+    #[serde(default)]
+    pub tts_voice_name: Option<String>,
+    #[serde(default)]
+    pub bottom_bar_controls: Vec<String>,
+    #[serde(default)]
+    pub updated_at: i64,
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
+pub struct RInstalledNovelPlugin {
+    #[serde(default)]
+    pub id: String,
+    #[serde(default)]
+    pub name: String,
+    #[serde(default)]
+    pub lang: String,
+    #[serde(default)]
+    pub version: String,
+    #[serde(default)]
+    pub site: String,
+    #[serde(default)]
+    pub icon_url: String,
+    #[serde(default)]
+    pub script_url: String,
+}
+
+/// Persisted local novel sync state stored in `<data_dir>/novel_sync_state.json`.
+/// Ensures Android <-> Desktop round-trips never drop bookmarks, highlights, plugin manifests,
+/// or Android-only reader preferences even before desktop UI exposes every feature.
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct NovelSyncState {
+    #[serde(default)]
+    pub bookmarks: Vec<RNovelBookmark>,
+    #[serde(default)]
+    pub highlights: Vec<RNovelHighlight>,
+    #[serde(default)]
+    pub plugin_manifests: Vec<RInstalledNovelPlugin>,
+    #[serde(default)]
+    pub last_reader_prefs: Option<RNovelReaderPrefs>,
+}
+
+const LOCAL_EPUB_SOURCE: &str = "NOVEL___local_epub__";
+const NOVEL_SYNC_STATE_FILE: &str = "novel_sync_state.json";
+
+/// Returns `true` for local manga sources or local EPUB/file novel sources that must never be
+/// exported to or imported from Google Drive replicas.
+pub fn is_local_source(source: &str, url: &str) -> bool {
+    let s = source.trim();
+    let u = url.trim();
+    s.eq_ignore_ascii_case("local")
+        || s.eq_ignore_ascii_case(LOCAL_EPUB_SOURCE)
+        || s.eq_ignore_ascii_case("__local_epub__")
+        || s.to_ascii_lowercase().starts_with("novel___local_")
+        || u.starts_with("file://")
+}
+
+pub fn load_novel_sync_state(data_dir: &std::path::Path) -> NovelSyncState {
+    let path = data_dir.join(NOVEL_SYNC_STATE_FILE);
+    std::fs::read_to_string(path)
+        .ok()
+        .and_then(|s| serde_json::from_str(&s).ok())
+        .unwrap_or_default()
+}
+
+pub fn save_novel_sync_state(data_dir: &std::path::Path, state: &NovelSyncState) {
+    let _ = std::fs::create_dir_all(data_dir);
+    let path = data_dir.join(NOVEL_SYNC_STATE_FILE);
+    let tmp = data_dir.join(format!("{NOVEL_SYNC_STATE_FILE}.tmp"));
+    if let Ok(json) = serde_json::to_string_pretty(state) {
+        if std::fs::write(&tmp, json).is_ok() {
+            let _ = std::fs::rename(&tmp, &path);
+        }
+    }
+}
+
+pub fn collect_installed_novel_plugins() -> Vec<RInstalledNovelPlugin> {
+    if !crate::services::novel_addon::is_installed() {
+        return Vec::new();
+    }
+    crate::services::novel_addon::get_installed_plugins()
+        .unwrap_or_default()
+        .into_iter()
+        .map(|p| RInstalledNovelPlugin {
+            id: p.id,
+            name: p.name,
+            lang: p.lang,
+            version: p.version,
+            site: p.site,
+            icon_url: p.icon_url,
+            script_url: p.script_url,
+        })
+        .collect()
+}
+
+pub fn export_novel_reader_prefs(
+    prefs: &AppPrefs,
+    base: Option<&RNovelReaderPrefs>,
+) -> RNovelReaderPrefs {
+    let mut out = base.cloned().unwrap_or_default();
+    out.font_size_sp = f32::from(prefs.novel_font_size.clamp(12, 32));
+    out.line_height_multiplier = f32::from(prefs.novel_line_height.clamp(110, 250)) / 100.0;
+    out.paragraph_spacing_dp = f32::from(prefs.novel_para_spacing);
+    if !prefs.novel_font_family.eq_ignore_ascii_case("custom") {
+        out.font_family = prefs.novel_font_family.clone();
+    } else if out.font_family.is_empty() {
+        out.font_family = "serif".to_string();
+    }
+    out.theme = prefs.novel_theme.clone();
+    out.text_align = prefs.novel_text_align.clone();
+    out.paragraph_indent_dp = if prefs.novel_first_line_indent {
+        if out.paragraph_indent_dp > 0.0 {
+            out.paragraph_indent_dp
+        } else {
+            24.0
+        }
+    } else {
+        0.0
+    };
+    out.bionic_reading = prefs.novel_bionic;
+    out.show_info_bar = prefs.novel_show_meta;
+    out.updated_at = prefs.novel_prefs_updated_at.max(out.updated_at);
+    out
+}
+
+pub fn populate_replica_novel_sync(
+    replica: &mut Replica,
+    prefs: &AppPrefs,
+    data_dir: &std::path::Path,
+) {
+    let state = load_novel_sync_state(data_dir);
+    replica.novel_bookmarks = state.bookmarks;
+    replica.novel_highlights = state.highlights;
+    replica.novel_reader_prefs = Some(export_novel_reader_prefs(
+        prefs,
+        state.last_reader_prefs.as_ref(),
+    ));
+    replica.installed_novel_plugins = collect_installed_novel_plugins();
+}
+
+pub fn merge_novel_sync_from_replicas(
+    replicas: &[Replica],
+    prefs: &mut AppPrefs,
+    state: &mut NovelSyncState,
+) {
+    // 1. Merge novel bookmarks by id (latest created_at wins)
+    let mut bm_by_id: HashMap<String, RNovelBookmark> = state
+        .bookmarks
+        .drain(..)
+        .filter(|b| !b.id.is_empty())
+        .map(|b| (b.id.clone(), b))
+        .collect();
+    for rep in replicas {
+        for bm in &rep.novel_bookmarks {
+            if bm.id.is_empty() {
+                continue;
+            }
+            bm_by_id
+                .entry(bm.id.clone())
+                .and_modify(|existing| {
+                    if bm.created_at >= existing.created_at {
+                        *existing = bm.clone();
+                    }
+                })
+                .or_insert_with(|| bm.clone());
+        }
+    }
+    let mut merged_bms: Vec<RNovelBookmark> = bm_by_id.into_values().collect();
+    merged_bms.sort_by(|a, b| b.created_at.cmp(&a.created_at).then_with(|| a.id.cmp(&b.id)));
+    state.bookmarks = merged_bms;
+
+    // 2. Merge novel highlights by id (latest created_at wins)
+    let mut hl_by_id: HashMap<String, RNovelHighlight> = state
+        .highlights
+        .drain(..)
+        .filter(|h| !h.id.is_empty())
+        .map(|h| (h.id.clone(), h))
+        .collect();
+    for rep in replicas {
+        for hl in &rep.novel_highlights {
+            if hl.id.is_empty() {
+                continue;
+            }
+            hl_by_id
+                .entry(hl.id.clone())
+                .and_modify(|existing| {
+                    if hl.created_at >= existing.created_at {
+                        *existing = hl.clone();
+                    }
+                })
+                .or_insert_with(|| hl.clone());
+        }
+    }
+    let mut merged_hls: Vec<RNovelHighlight> = hl_by_id.into_values().collect();
+    merged_hls.sort_by(|a, b| b.created_at.cmp(&a.created_at).then_with(|| a.id.cmp(&b.id)));
+    state.highlights = merged_hls;
+
+    // 3. Merge incoming novel plugin manifests into local manifest cache (no JS binaries)
+    let mut plugin_by_id: HashMap<String, RInstalledNovelPlugin> = state
+        .plugin_manifests
+        .drain(..)
+        .filter(|p| !p.id.is_empty())
+        .map(|p| (p.id.clone(), p))
+        .collect();
+    for rep in replicas {
+        for pl in &rep.installed_novel_plugins {
+            if pl.id.is_empty() {
+                continue;
+            }
+            plugin_by_id.insert(pl.id.clone(), pl.clone());
+        }
+    }
+    let mut merged_plugins: Vec<RInstalledNovelPlugin> = plugin_by_id.into_values().collect();
+    merged_plugins.sort_by(|a, b| a.id.cmp(&b.id));
+    state.plugin_manifests = merged_plugins;
+
+    // 4. LWW merge for shared novel reader prefs by updated_at (never overwriting device-local font paths)
+    let newest_remote = replicas
+        .iter()
+        .filter_map(|r| r.novel_reader_prefs.as_ref())
+        .max_by_key(|p| p.updated_at);
+    if let Some(remote) = newest_remote {
+        if remote.updated_at > prefs.novel_prefs_updated_at {
+            if remote.font_size_sp > 0.0 {
+                prefs.novel_font_size = remote.font_size_sp.round().clamp(12.0, 32.0) as u8;
+            }
+            if remote.line_height_multiplier > 0.0 {
+                prefs.novel_line_height =
+                    (remote.line_height_multiplier * 100.0).round().clamp(110.0, 250.0) as u8;
+            }
+            if remote.paragraph_spacing_dp >= 0.0 {
+                prefs.novel_para_spacing = remote.paragraph_spacing_dp.round().clamp(0.0, 48.0) as u8;
+            }
+            if !remote.font_family.trim().is_empty()
+                && !remote.font_family.eq_ignore_ascii_case("custom")
+            {
+                prefs.novel_font_family = remote.font_family.clone();
+            }
+            if !remote.theme.trim().is_empty() {
+                prefs.novel_theme = remote.theme.clone();
+            }
+            if !remote.text_align.trim().is_empty() {
+                prefs.novel_text_align = remote.text_align.clone();
+            }
+            prefs.novel_first_line_indent = remote.paragraph_indent_dp > 0.0;
+            prefs.novel_bionic = remote.bionic_reading;
+            prefs.novel_show_meta = remote.show_info_bar;
+            prefs.novel_prefs_updated_at = remote.updated_at;
+            state.last_reader_prefs = Some(remote.clone());
+        } else if state.last_reader_prefs.is_none() {
+            state.last_reader_prefs = Some(remote.clone());
+        }
+    }
+}
+
+pub fn merge_and_persist_novel_sync(
+    replicas: &[Replica],
+    prefs: &mut AppPrefs,
+    data_dir: &std::path::Path,
+) {
+    let mut state = load_novel_sync_state(data_dir);
+    merge_novel_sync_from_replicas(replicas, prefs, &mut state);
+    save_novel_sync_state(data_dir, &state);
+}
+
 /// Lightweight source descriptor passed from `ExtensionRegistry` for cross-platform source mapping.
 #[derive(Clone, Debug, Default)]
 pub struct SourceCatalogEntry {
@@ -771,6 +1131,9 @@ impl SourceMapper {
         if trimmed.eq_ignore_ascii_case("local") {
             return "LOCAL".to_string();
         }
+        if trimmed.starts_with(NOVEL_SOURCE_PREFIX) {
+            return trimmed.to_string();
+        }
         if !trimmed.is_empty() && trimmed.bytes().all(|b| b.is_ascii_digit()) {
             return format!("MIHON_{trimmed}");
         }
@@ -808,6 +1171,17 @@ impl SourceMapper {
         }
         if trimmed.eq_ignore_ascii_case("LOCAL") {
             return ("local".to_string(), "Local".to_string());
+        }
+        // Preserve Android/Desktop web novel sources verbatim before any manga catalog/host matching.
+        if let Some(plugin_id) = trimmed.strip_prefix(NOVEL_SOURCE_PREFIX) {
+            let label = if let Some(existing) = self.by_id.get(trimmed) {
+                existing.name.clone()
+            } else if plugin_id.is_empty() {
+                "Novel".to_string()
+            } else {
+                plugin_id.to_string()
+            };
+            return (trimmed.to_string(), label);
         }
 
         // Check MIHON_<num> or bare numeric ID
@@ -1688,7 +2062,7 @@ pub fn build_local_replica(
             .and_then(|v| v.as_str())
             .unwrap_or("")
             .to_string();
-        if raw_url.is_empty() || entry.source.eq_ignore_ascii_case("local") {
+        if raw_url.is_empty() || is_local_source(&entry.source, &raw_url) {
             continue;
         }
         // Preserve original Android source/url/id verbatim if this entry came from Android,
@@ -1935,6 +2309,7 @@ pub fn build_local_replica(
     let r_sources = if flags.sources {
         enabled_sources
             .iter()
+            .filter(|src| !is_local_source(src, ""))
             .enumerate()
             .map(|(idx, src)| RSource {
                 source: mapper.to_android_source(src),
@@ -1999,6 +2374,10 @@ pub fn build_local_replica(
         installed_extensions: Vec::new(),
         sandboxed_extensions: None,
         hidden_images: Vec::new(),
+        novel_bookmarks: Vec::new(),
+        novel_highlights: Vec::new(),
+        novel_reader_prefs: None,
+        installed_novel_plugins: Vec::new(),
     }
 }
 
@@ -2025,6 +2404,7 @@ pub fn perform_sync(
     source_catalog: &[SourceCatalogEntry],
     prefer_rust: bool,
     force_full_merge: bool,
+    prefs: &AppPrefs,
     data_dir: &std::path::Path,
 ) -> Result<RemoteMergePayload, String> {
     let token = refresh_access_token(client_id, client_secret, data_dir)?;
@@ -2065,7 +2445,7 @@ pub fn perform_sync(
     let mut mapper = SourceMapper::new(source_catalog, prefer_rust);
     mapper.learn_from_replicas(&remote_replicas);
 
-    let local_replica = build_local_replica(
+    let mut local_replica = build_local_replica(
         device_id,
         flags,
         &mapper,
@@ -2074,6 +2454,7 @@ pub fn perform_sync(
         enabled_sources,
         tombstones,
     );
+    populate_replica_novel_sync(&mut local_replica, prefs, data_dir);
     let uploaded_series = local_replica.manga.len();
     let json_bytes = serde_json::to_vec(&local_replica)
         .map_err(|e| format!("Failed to serialize replica: {e}"))?;
@@ -2322,6 +2703,11 @@ fn find_or_insert_entry<'a>(
             cleared_ts: 0,
             bookmarked: false,
             read_later: false,
+            title_override: None,
+            cover_override: None,
+            author_override: None,
+            description_override: None,
+            content_rating_override: None,
         }
     });
     index.record(mb, &entry.source, &target_key);
@@ -2450,9 +2836,13 @@ pub fn apply_replicas_to_library(
     let mut merged_series = 0usize;
 
     // 0. Build cross-replica manga lookup table so every replica can resolve MangaBackup metadata.
+    // Exclude local manga sources and local EPUB/file novel sources on import.
     let mut manga_by_id: HashMap<i64, &MangaBackup> = HashMap::new();
     for rep in replicas {
         for m in &rep.manga {
+            if is_local_source(&m.source, &m.url) {
+                continue;
+            }
             manga_by_id
                 .entry(m.id)
                 .and_modify(|existing| {
@@ -3013,6 +3403,9 @@ pub fn apply_replicas_to_library(
         let mut src_winners: HashMap<&str, (i64, &RSource)> = HashMap::new();
         for rep in replicas {
             for rs in &rep.sources {
+                if is_local_source(&rs.source, "") {
+                    continue;
+                }
                 match src_winners.get(rs.source.as_str()) {
                     Some((prev_v, _)) if *prev_v >= rs.v => {}
                     _ => {
@@ -3269,6 +3662,10 @@ mod tests {
             installed_extensions: Vec::new(),
             sandboxed_extensions: None,
             hidden_images: Vec::new(),
+            novel_bookmarks: Vec::new(),
+            novel_highlights: Vec::new(),
+            novel_reader_prefs: None,
+            installed_novel_plugins: Vec::new(),
         }
     }
 
@@ -3755,5 +4152,251 @@ mod tests {
         assert_eq!(out.scrobblings.len(), 2);
         assert!(out.scrobblings.iter().any(|s| s.scrobbler == 3 && s.chapter == 42));
         assert!(out.scrobblings.iter().any(|s| s.scrobbler == 5 && s.status.as_deref() == Some("COMPLETED")));
+    }
+
+    #[test]
+    fn novel_sources_preserved_and_local_epubs_excluded() {
+        assert_eq!(REPLICA_SCHEMA, 3);
+
+        let catalog = vec![SourceCatalogEntry {
+            id: "rs:novelfire::en".into(),
+            name: "NovelFire Manga".into(),
+            lang: "en".into(),
+            pkg: String::new(),
+            base_url: "https://novelfire.net".into(),
+        }];
+        let mapper = SourceMapper::new(&catalog, true);
+
+        // Must short-circuit NOVEL_* verbatim before normalized-name/host matching.
+        let (ds, label) = mapper.to_desktop_source(
+            "NOVEL_novelfire",
+            "/book/shadow-slave",
+            "https://novelfire.net/book/shadow-slave",
+        );
+        assert_eq!(ds, "NOVEL_novelfire");
+        assert_eq!(label, "novelfire");
+        assert_eq!(mapper.to_android_source("NOVEL_novelfire"), "NOVEL_novelfire");
+
+        let flags = GDriveContentFlags::default();
+        let mk_novel_entry = |src: &str, label: &str, url: &str, title: &str| LibraryEntry {
+            source: src.into(),
+            origin_label: label.into(),
+            manga: json!({
+                "url": url,
+                "title": title,
+                "thumbnailUrl": "",
+                "kind": "novel"
+            }),
+            pinned: true,
+            added_at: 1000,
+            chapters: std::sync::Arc::new(Vec::new()),
+            progress: None,
+            muted_groups: Vec::new(),
+            groups_locked: false,
+            sync: None,
+            sync1: None,
+            marks: Default::default(),
+            saved_marks: Default::default(),
+            shelves: Vec::new(),
+            track_links: Vec::new(),
+            per_chapter_marks: true,
+            cleared_ts: 0,
+            bookmarked: false,
+            read_later: false,
+            title_override: None,
+            cover_override: None,
+            author_override: None,
+            description_override: None,
+            content_rating_override: None,
+        };
+        let mut entries = HashMap::new();
+        entries.insert(
+            "NOVEL_novelfire::/book/shadow-slave".into(),
+            mk_novel_entry(
+                "NOVEL_novelfire",
+                "NovelFire",
+                "/book/shadow-slave",
+                "Shadow Slave",
+            ),
+        );
+        entries.insert(
+            "NOVEL___local_epub__::/home/user/book.epub".into(),
+            mk_novel_entry(
+                "NOVEL___local_epub__",
+                "Local EPUB",
+                "/home/user/book.epub",
+                "Local Book",
+            ),
+        );
+
+        let exported = build_local_replica(
+            "desk",
+            &flags,
+            &mapper,
+            &entries,
+            &[],
+            &["NOVEL_novelfire".into(), "NOVEL___local_epub__".into()],
+            &[],
+        );
+        assert_eq!(exported.schema, 3);
+        assert_eq!(exported.manga.len(), 1);
+        assert_eq!(exported.manga[0].source, "NOVEL_novelfire");
+        assert!(exported.sources.iter().all(|s| s.source != "NOVEL___local_epub__"));
+
+        // Incoming replica containing a local EPUB must also be skipped on import.
+        let remote = Replica {
+            schema: 3,
+            device_id: "android-1".into(),
+            manga: vec![MangaBackup {
+                id: 999,
+                title: "Phone Local EPUB".into(),
+                url: "file:///storage/emulated/0/book.epub".into(),
+                source: "NOVEL___local_epub__".into(),
+                ..Default::default()
+            }],
+            favourites: vec![RFavourite {
+                manga_id: 999,
+                category_uid: "t:Default".into(),
+                created_at: 2000,
+                v: 2000,
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let mut import_entries = HashMap::new();
+        let mut cats = Vec::new();
+        let mut enabled = Vec::new();
+        let mut tombs = Vec::new();
+        apply_replicas_to_library(
+            &[remote],
+            &flags,
+            &mapper,
+            &mut import_entries,
+            &mut cats,
+            &mut enabled,
+            &mut tombs,
+        );
+        assert!(import_entries.is_empty());
+    }
+
+    #[test]
+    fn novel_schema3_bookmarks_highlights_plugins_and_prefs_lww_merge() {
+        let mut prefs = AppPrefs::default();
+        prefs.novel_custom_font_path = "/usr/share/fonts/MyLocal.ttf".into();
+        prefs.novel_custom_font_name = "MyLocal".into();
+        prefs.novel_prefs_updated_at = 1000;
+
+        let mut state = NovelSyncState {
+            bookmarks: vec![RNovelBookmark {
+                id: "bm-1".into(),
+                book_title: "Book A".into(),
+                chapter_index: 1,
+                chapter_title: "Ch 1".into(),
+                block_index: 2,
+                excerpt: "Old excerpt".into(),
+                created_at: 100,
+            }],
+            highlights: vec![RNovelHighlight {
+                id: "hl-1".into(),
+                book_title: "Book A".into(),
+                chapter_index: 1,
+                chapter_title: "Ch 1".into(),
+                block_index: 3,
+                excerpt: "Highlight".into(),
+                note: Some("Old note".into()),
+                color_key: Some("amber".into()),
+                created_at: 100,
+            }],
+            ..Default::default()
+        };
+
+        let remote = Replica {
+            schema: 3,
+            device_id: "android-1".into(),
+            novel_bookmarks: vec![
+                RNovelBookmark {
+                    id: "bm-1".into(),
+                    book_title: "Book A".into(),
+                    chapter_index: 1,
+                    chapter_title: "Ch 1".into(),
+                    block_index: 2,
+                    excerpt: "Newer excerpt".into(),
+                    created_at: 500,
+                },
+                RNovelBookmark {
+                    id: "bm-2".into(),
+                    book_title: "Book B".into(),
+                    chapter_index: 4,
+                    chapter_title: "Ch 4".into(),
+                    block_index: 8,
+                    excerpt: "Second bm".into(),
+                    created_at: 400,
+                },
+            ],
+            novel_highlights: vec![RNovelHighlight {
+                id: "hl-1".into(),
+                book_title: "Book A".into(),
+                chapter_index: 1,
+                chapter_title: "Ch 1".into(),
+                block_index: 3,
+                excerpt: "Highlight".into(),
+                note: Some("Updated note".into()),
+                color_key: Some("mint".into()),
+                created_at: 600,
+            }],
+            installed_novel_plugins: vec![RInstalledNovelPlugin {
+                id: "novelfire".into(),
+                name: "NovelFire".into(),
+                lang: "English".into(),
+                version: "1.0.2".into(),
+                site: "https://novelfire.net".into(),
+                icon_url: "https://novelfire.net/icon.png".into(),
+                script_url: "https://example.com/novelfire.js".into(),
+            }],
+            novel_reader_prefs: Some(RNovelReaderPrefs {
+                font_size_sp: 21.0,
+                line_height_multiplier: 1.85,
+                paragraph_spacing_dp: 18.0,
+                paragraph_indent_dp: 24.0,
+                font_family: "serif".into(),
+                theme: "sepia".into(),
+                text_align: "center".into(),
+                bionic_reading: true,
+                show_info_bar: false,
+                tts_speed: 1.25,
+                updated_at: 2000,
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+
+        merge_novel_sync_from_replicas(&[remote], &mut prefs, &mut state);
+
+        assert_eq!(state.bookmarks.len(), 2);
+        assert_eq!(state.bookmarks[0].id, "bm-1");
+        assert_eq!(state.bookmarks[0].excerpt, "Newer excerpt");
+        assert_eq!(state.highlights[0].note.as_deref(), Some("Updated note"));
+        assert_eq!(state.plugin_manifests.len(), 1);
+        assert_eq!(state.plugin_manifests[0].id, "novelfire");
+
+        assert_eq!(prefs.novel_font_size, 21);
+        assert_eq!(prefs.novel_line_height, 185);
+        assert_eq!(prefs.novel_para_spacing, 18);
+        assert_eq!(prefs.novel_font_family, "serif");
+        assert_eq!(prefs.novel_theme, "sepia");
+        assert_eq!(prefs.novel_text_align, "center");
+        assert!(prefs.novel_first_line_indent);
+        assert!(prefs.novel_bionic);
+        assert!(!prefs.novel_show_meta);
+        assert_eq!(prefs.novel_prefs_updated_at, 2000);
+        // Device-local custom font path must never be overwritten.
+        assert_eq!(prefs.novel_custom_font_path, "/usr/share/fonts/MyLocal.ttf");
+        assert_eq!(prefs.novel_custom_font_name, "MyLocal");
+
+        // Round-trip export preserves Android-only fields like tts_speed.
+        let exported = export_novel_reader_prefs(&prefs, state.last_reader_prefs.as_ref());
+        assert!((exported.tts_speed - 1.25).abs() < 0.001);
+        assert_eq!(exported.font_size_sp, 21.0);
+        assert!((exported.line_height_multiplier - 1.85).abs() < 0.001);
     }
 }

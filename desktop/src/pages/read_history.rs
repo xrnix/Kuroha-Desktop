@@ -52,11 +52,17 @@ impl ReadingLog {
     }
 
     fn entry_row(&mut self, idx: usize, now: i64, cx: &mut Context<Self>) -> AnyElement {
+        let is_novel = self.entries[idx].is_novel();
         let src = self.registry.read(cx).source(&self.entries[idx].source);
         let thumb_url = self.entries[idx].manga["thumbnailUrl"].as_str().map(str::to_string);
+        let cover_src = if is_novel {
+            Some(CoverSource::RemoteCover)
+        } else {
+            src.map(CoverSource::Cover)
+        };
         let art = self
             .covers
-            .get(&self.cache, src.map(CoverSource::Cover), thumb_url.as_deref(), |v: &mut ReadingLog| &mut v.covers, cx);
+            .get(&self.cache, cover_src, thumb_url.as_deref(), |v: &mut ReadingLog| &mut v.covers, cx);
         let item = &self.entries[idx];
         let Some(prog) = item.progress.clone() else {
             return div().into_any_element();
@@ -77,9 +83,10 @@ impl ReadingLog {
             .absolute()
             .left(u(6.0))
             .top(u(30.0))
-            .size(u(7.0))
+            .size(u(7.5))
             .rounded_full()
-            .bg(crate::rgb(CLR_ACCENT));
+            .bg(crate::rgb(CLR_ACCENT))
+            .shadow(crate::shadow_accent_dot());
 
         let title_link = div()
             .id(("history-title", idx))
@@ -115,12 +122,14 @@ impl ReadingLog {
             .rounded(u(crate::R_LG))
             .border_1()
             .border_color(crate::rgb(CLR_RULE))
-            .bg(crate::rgb(CLR_SURFACE))
+            .bg(crate::surface_sheen())
+            .shadow(crate::shadow_card())
             .cursor_pointer()
             .hover(|style| {
                 style
                     .bg(crate::rgb(CLR_HOVER))
                     .border_color(crate::rgb(crate::CLR_LINE))
+                    .shadow(crate::shadow_card_hover())
             })
             .child(timeline_line)
             .child(timeline_dot)
@@ -177,7 +186,16 @@ impl ReadingLog {
             )
             .on_click(cx.listener(move |this, _, _, cx| {
                 let entry = &this.entries[idx];
-                let (Some(source), Some(ch_idx)) = (this.registry.read(cx).source(&entry.source), entry.active_chapter_idx()) else {
+                let resolved = if entry.is_novel() {
+                    Some(
+                        this.registry
+                            .read(cx)
+                            .resolve_source_or_stub(&entry.source, &entry.origin_label),
+                    )
+                } else {
+                    this.registry.read(cx).source(&entry.source)
+                };
+                let (Some(source), Some(ch_idx)) = (resolved, entry.active_chapter_idx()) else {
                     return;
                 };
                 let pg = entry.progress.as_ref().map_or(0, |p| p.page);

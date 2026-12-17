@@ -5,7 +5,7 @@ use crate::controls::{InputSignal, InputField};
 use crate::store::{AppPrefs, LibraryStore, SyncState};
 use crate::{
     CLR_ACCENT, CLR_ACCENT_FG, CLR_BG, CLR_FAINT, CLR_HOVER, CLR_LINE, CLR_MUTED, CLR_RULE,
-    CLR_SURFACE, CLR_TEXT, fonts, u,
+    CLR_SURFACE, CLR_TEXT, ON_ACCENT, R_LG, R_MD, R_SM, R_XS, fonts, rgb, u,
 };
 use gpui::{
     AnimationExt as _,
@@ -15,21 +15,25 @@ use gpui::{
 };
 use std::time::{Duration, Instant};
 
+pub struct OpenNovelsTab;
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum SettingsTab {
     Appearance = 0,
     Reader = 1,
-    Downloads = 2,
-    StorageNetwork = 3,
-    Services = 4,
-    Backups = 5,
-    Privacy = 6,
+    Novels = 2,
+    Downloads = 3,
+    StorageNetwork = 4,
+    Services = 5,
+    Backups = 6,
+    Privacy = 7,
 }
 
 impl SettingsTab {
-    const ALL: [(Self, &'static str, &'static str); 7] = [
+    const ALL: [(Self, &'static str, &'static str); 8] = [
         (Self::Appearance, "icons/palette.svg", "Appearance"),
         (Self::Reader, "icons/book-open.svg", "Reader settings"),
+        (Self::Novels, "icons/book-open.svg", "Novels"),
         (Self::Downloads, "icons/download.svg", "Downloads"),
         (Self::StorageNetwork, "icons/globe.svg", "Storage & Network"),
         (Self::Services, "icons/refresh-cw.svg", "Services & Sync"),
@@ -63,7 +67,13 @@ pub struct PreferencesView {
     pass_input: Entity<InputField>,
     backup_msg: String,
     downloads_rebuilt: bool,
+    pin_setup_input: Entity<InputField>,
+    pin_msg: String,
+    addon_busy: bool,
+    addon_msg: String,
 }
+
+impl gpui::EventEmitter<OpenNovelsTab> for PreferencesView {}
 
 impl PreferencesView {
     pub fn new(
@@ -132,6 +142,9 @@ impl PreferencesView {
 
 
 
+        let pin_setup_input = make_input("New PIN (4+ chars)", "", cx);
+        pin_setup_input.update(cx, |i, _| i.secret = true);
+
         Self {
             store,
             registry,
@@ -157,6 +170,10 @@ impl PreferencesView {
             pass_input,
             backup_msg: String::new(),
             downloads_rebuilt: false,
+            pin_setup_input,
+            pin_msg: String::new(),
+            addon_busy: false,
+            addon_msg: String::new(),
         }
     }
 
@@ -248,6 +265,7 @@ impl PreferencesView {
                         &input.source_catalog,
                         input.prefer_rust,
                         input.force_full_merge,
+                        &input.prefs,
                         &input.data_dir,
                     )
                 })
@@ -549,27 +567,234 @@ impl PreferencesView {
         });
 
         let light_now = crate::is_light();
+        let active_scheme = crate::color_scheme();
+        let st_dark = self.store.clone();
+        let st_light = self.store.clone();
         let theme_row = setting_row(
-            "Theme",
-            "Switch between Kuroha's warm dark canvas and light editorial mode.".into(),
+            "Appearance mode",
+            "Switch between dark studio mode and light editorial paper mode.".into(),
             div()
+                .flex()
+                .gap(u(6.))
                 .child(
-                    chip_button("theme-dark", "Dark", !light_now).on_click(|_, win, _| {
+                    chip_button("theme-dark", "Dark", !light_now).on_click(move |_, win, cx| {
                         crate::set_light(false);
+                        st_dark.update(cx, |s, cx| {
+                            s.mutate_prefs(cx, |p| p.light_theme = false);
+                        });
                         win.refresh();
                     }),
                 )
                 .child(
-                    chip_button("theme-light", "Light", light_now).on_click(|_, win, _| {
+                    chip_button("theme-light", "Light", light_now).on_click(move |_, win, cx| {
                         crate::set_light(true);
+                        st_light.update(cx, |s, cx| {
+                            s.mutate_prefs(cx, |p| p.light_theme = true);
+                        });
                         win.refresh();
                     }),
                 ),
-        )
-        .border_b_0();
+        );
+
+        let scheme_cards: Vec<AnyElement> = crate::ColorScheme::ALL
+            .iter()
+            .copied()
+            .map(|scheme| {
+                let selected = scheme == active_scheme;
+                let pal = scheme.palette(light_now);
+                let st_pick = self.store.clone();
+
+                div()
+                    .id(SharedString::from(format!("scheme-{}", scheme.id())))
+                    .cursor_pointer()
+                    .rounded(u(R_LG))
+                    .border_1()
+                    .border_color(if selected {
+                        rgb(CLR_ACCENT)
+                    } else {
+                        rgb(CLR_RULE)
+                    })
+                    .bg(if selected {
+                        rgb(CLR_HOVER)
+                    } else {
+                        rgb(CLR_BG)
+                    })
+                    .p(u(12.))
+                    .flex()
+                    .flex_col()
+                    .gap(u(10.))
+                    .hover(|s| {
+                        s.border_color(rgb(if selected { CLR_ACCENT } else { CLR_LINE }))
+                            .bg(rgb(CLR_HOVER))
+                    })
+                    .on_click(move |_, win, cx| {
+                        crate::set_color_scheme(scheme);
+                        st_pick.update(cx, |s, cx| {
+                            s.mutate_prefs(cx, |p| p.color_scheme = scheme.id().to_string());
+                        });
+                        win.refresh();
+                    })
+                    // Mini live palette preview window
+                    .child(
+                        div()
+                            .w_full()
+                            .h(u(48.))
+                            .rounded(u(R_MD))
+                            .border_1()
+                            .border_color(gpui::rgb(pal.line))
+                            .bg(gpui::rgb(pal.bg))
+                            .p(u(8.))
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .gap(u(8.))
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .h_full()
+                                    .rounded(u(R_SM))
+                                    .border_1()
+                                    .border_color(gpui::rgb(pal.rule))
+                                    .bg(gpui::rgb(pal.surface))
+                                    .px(u(8.))
+                                    .py(u(6.))
+                                    .flex()
+                                    .flex_col()
+                                    .justify_between()
+                                    .child(
+                                        div()
+                                            .w(u(54.))
+                                            .h(u(5.))
+                                            .rounded(u(2.5))
+                                            .bg(gpui::rgb(pal.text)),
+                                    )
+                                    .child(
+                                        div()
+                                            .w(u(34.))
+                                            .h(u(4.))
+                                            .rounded(u(2.))
+                                            .bg(gpui::rgb(pal.muted)),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .flex_none()
+                                    .flex()
+                                    .items_center()
+                                    .gap(u(5.))
+                                    .child(
+                                        div()
+                                            .w(u(18.))
+                                            .h(u(18.))
+                                            .rounded_full()
+                                            .border_1()
+                                            .border_color(gpui::rgb(pal.line))
+                                            .bg(gpui::rgb(pal.accent)),
+                                    )
+                                    .child(
+                                        div()
+                                            .w(u(10.))
+                                            .h(u(18.))
+                                            .rounded(u(R_XS))
+                                            .bg(gpui::rgb(pal.accent_fg)),
+                                    ),
+                            ),
+                    )
+                    // Name, active pill, and editorial tagline
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap(u(3.))
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .justify_between()
+                                    .gap(u(8.))
+                                    .child(
+                                        div()
+                                            .font_family(crate::fonts::sans())
+                                            .text_size(u(13.))
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(rgb(if selected {
+                                                CLR_ACCENT_FG
+                                            } else {
+                                                CLR_TEXT
+                                            }))
+                                            .child(scheme.name()),
+                                    )
+                                    .when(selected, |d| {
+                                        d.child(
+                                            div()
+                                                .px(u(6.))
+                                                .py(u(2.))
+                                                .rounded(u(R_XS))
+                                                .bg(rgb(CLR_ACCENT))
+                                                .font_family(crate::fonts::mono())
+                                                .text_size(u(9.5))
+                                                .font_weight(FontWeight::SEMIBOLD)
+                                                .text_color(rgb(ON_ACCENT))
+                                                .child("ACTIVE"),
+                                        )
+                                    }),
+                            )
+                            .child(
+                                div()
+                                    .font_family(crate::fonts::sans())
+                                    .text_size(u(11.5))
+                                    .text_color(rgb(CLR_MUTED))
+                                    .child(scheme.tagline()),
+                            ),
+                    )
+                    .into_any_element()
+            })
+            .collect();
+
+        let schemes_block = div()
+            .w_full()
+            .pt(u(14.))
+            .flex()
+            .flex_col()
+            .gap(u(12.))
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(u(3.))
+                    .child(
+                        div()
+                            .font_family(crate::fonts::sans())
+                            .text_size(u(14.))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(rgb(CLR_TEXT))
+                            .child("Color scheme"),
+                    )
+                    .child(
+                        div()
+                            .font_family(crate::fonts::sans())
+                            .text_size(u(12.5))
+                            .text_color(rgb(CLR_MUTED))
+                            .child("Curated editorial palettes with calibrated dark and light counterparts."),
+                    ),
+            )
+            .child(
+                div()
+                    .w_full()
+                    .grid()
+                    .grid_cols(2)
+                    .gap(u(10.))
+                    .children(scheme_cards),
+            );
 
         div()
-            .child(section_card("Theme", vec![theme_row.into_any_element()]))
+            .child(section_card(
+                "Theme",
+                vec![
+                    theme_row.into_any_element(),
+                    schemes_block.into_any_element(),
+                ],
+            ))
             .child(section_card(
                 "Interface & Lists",
                 vec![
@@ -823,6 +1048,32 @@ impl PreferencesView {
             div().children(speed_chips),
         );
 
+        let cur_filter = self.store.read(cx).prefs().reader_color_filter.clone();
+        let store_flt = self.store.clone();
+        let filter_presets = [
+            ("none", "None"),
+            ("grayscale", "Grayscale"),
+            ("invert", "Invert"),
+            ("sepia", "Sepia"),
+            ("warm_amber", "Amber"),
+            ("cool_blue", "Cool"),
+        ];
+        let filter_chips = div().flex().flex_wrap().gap(u(6.0)).children(
+            filter_presets.into_iter().enumerate().map(|(ix, (key, label))| {
+                let active = cur_filter == key;
+                let st = store_flt.clone();
+                let k = key.to_string();
+                chip_button(("reader-flt", ix), label, active).on_click(move |_, _, cx| {
+                    st.update(cx, |s, cx| s.mutate_prefs(cx, |p| p.reader_color_filter = k.clone()));
+                })
+            }),
+        );
+        let filter_row = setting_row(
+            "Color filter preset",
+            "Tint or tone overlay applied over reader pages".into(),
+            filter_chips,
+        );
+
         div()
             .child(section_card(
                 "Pages",
@@ -841,6 +1092,7 @@ impl PreferencesView {
                     bg_row.into_any_element(),
                     dim_row.into_any_element(),
                     warm_row.into_any_element(),
+                    filter_row.into_any_element(),
                 ],
             ))
             .child(section_card(
@@ -1219,6 +1471,66 @@ impl PreferencesView {
                         upd_toggle.into_any_element(),
                         upd_status_row.into_any_element(),
                     ],
+                )
+                .into_any_element(),
+            );
+        }
+
+        // Privacy App Lock (PIN)
+        {
+            let has_pin = !self.store.read(cx).prefs().app_lock_pin_hash.is_empty();
+            let pin_msg = self.pin_msg.clone();
+            let pin_row = div()
+                .flex()
+                .flex_col()
+                .gap(u(10.0))
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(u(10.0))
+                        .child(div().flex_1().child(self.pin_setup_input.clone()))
+                        .child(
+                            chip_button("pin-save-btn", if has_pin { "Update PIN" } else { "Enable Lock" }, true)
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    let val = this.pin_setup_input.read(cx).text.trim().to_string();
+                                    if val.len() < 4 {
+                                        this.pin_msg = "PIN must be at least 4 characters.".into();
+                                    } else {
+                                        let h = crate::store::hash_app_pin(&val);
+                                        this.store.update(cx, |s, cx| {
+                                            s.mutate_prefs(cx, |p| p.app_lock_pin_hash = h.clone());
+                                        });
+                                        this.pin_setup_input.update(cx, |i, cx| {
+                                            i.text.clear();
+                                            cx.notify();
+                                        });
+                                        this.pin_msg = "App Lock PIN saved. Kuroha will prompt on next launch.".into();
+                                    }
+                                    cx.notify();
+                                })),
+                        )
+                        .when(has_pin, |d| {
+                            d.child(
+                                chip_button("pin-clear-btn", "Disable Lock", false).on_click(
+                                    cx.listener(|this, _, _, cx| {
+                                        this.store.update(cx, |s, cx| {
+                                            s.mutate_prefs(cx, |p| p.app_lock_pin_hash.clear());
+                                        });
+                                        this.pin_msg = "App Lock disabled.".into();
+                                        cx.notify();
+                                    }),
+                                ),
+                            )
+                        }),
+                )
+                .when(!pin_msg.is_empty(), |d| {
+                    d.child(div().text_size(u(12.5)).text_color(rgb(CLR_MUTED)).child(pin_msg))
+                });
+            cards.push(
+                section_card(
+                    if has_pin { "App Lock (Enabled)" } else { "App Lock" },
+                    vec![pin_row.into_any_element()],
                 )
                 .into_any_element(),
             );
@@ -2107,6 +2419,239 @@ impl PreferencesView {
             .into_any_element()
     }
 
+    fn render_novels_pane(&self, cx: &mut Context<Self>) -> AnyElement {
+        let p = self.store.read(cx).prefs().clone();
+        let store_f = self.store.clone();
+        let font_row = setting_row(
+            "Typeface",
+            "Default reading typeface for light novels and EPUB books".into(),
+            div().flex().flex_wrap().gap(u(6.0)).children(
+                [("serif", "Serif"), ("sans", "Sans"), ("mono", "Mono")]
+                    .into_iter()
+                    .enumerate()
+                    .map(|(ix, (k, label))| {
+                        let st = store_f.clone();
+                        let val = k.to_string();
+                        chip_button(("nov-font", ix), label, p.novel_font_family == k).on_click(
+                            move |_, _, cx| {
+                                st.update(cx, |s, cx| {
+                                    s.mutate_prefs(cx, |p| p.novel_font_family = val.clone())
+                                });
+                            },
+                        )
+                    }),
+            ),
+        );
+
+        let store_sz = self.store.clone();
+        let size_row = setting_row(
+            "Font size",
+            "Base text size in pixels inside the novel reader".into(),
+            div().flex().flex_wrap().gap(u(6.0)).children(
+                [14u8, 16, 18, 20, 22, 26].into_iter().enumerate().map(|(ix, sz)| {
+                    let st = store_sz.clone();
+                    chip_button(("nov-sz", ix), format!("{sz}px"), p.novel_font_size == sz).on_click(
+                        move |_, _, cx| {
+                            st.update(cx, |s, cx| s.mutate_prefs(cx, |p| p.novel_font_size = sz));
+                        },
+                    )
+                }),
+            ),
+        );
+
+        let store_lh = self.store.clone();
+        let lh_row = setting_row(
+            "Line spacing",
+            "Vertical breathing room between lines of novel text".into(),
+            div().flex().flex_wrap().gap(u(6.0)).children(
+                [(140u8, "Compact"), (165, "Comfortable"), (190, "Relaxed")]
+                    .into_iter()
+                    .enumerate()
+                    .map(|(ix, (lh, label))| {
+                        let st = store_lh.clone();
+                        chip_button(("nov-lh", ix), label, p.novel_line_height == lh).on_click(
+                            move |_, _, cx| {
+                                st.update(cx, |s, cx| {
+                                    s.mutate_prefs(cx, |p| p.novel_line_height = lh)
+                                });
+                            },
+                        )
+                    }),
+            ),
+        );
+
+        let store_th = self.store.clone();
+        let theme_row = setting_row(
+            "Reader theme",
+            "Paper, Sepia, Dark, OLED, or match your active Kuroha palette".into(),
+            div().flex().flex_wrap().gap(u(6.0)).children(
+                [
+                    ("app", "App"),
+                    ("paper", "Paper"),
+                    ("sepia", "Sepia"),
+                    ("dark", "Dark"),
+                    ("oled", "OLED"),
+                ]
+                .into_iter()
+                .enumerate()
+                .map(|(ix, (k, label))| {
+                    let st = store_th.clone();
+                    let val = k.to_string();
+                    chip_button(("nov-th", ix), label, p.novel_theme == k).on_click(
+                        move |_, _, cx| {
+                            st.update(cx, |s, cx| {
+                                s.mutate_prefs(cx, |p| p.novel_theme = val.clone())
+                            });
+                        },
+                    )
+                }),
+            ),
+        );
+
+        let store_bio = self.store.clone();
+        let bionic_row = setting_row(
+            "Bionic reading",
+            "Emphasize word prefixes to guide eye movement across long chapters".into(),
+            div().flex().gap(u(6.0)).children([
+                chip_button("nov-bio-off", "Off", !p.novel_bionic).on_click({
+                    let st = store_bio.clone();
+                    move |_, _, cx| {
+                        st.update(cx, |s, cx| s.mutate_prefs(cx, |p| p.novel_bionic = false));
+                    }
+                }),
+                chip_button("nov-bio-on", "On", p.novel_bionic).on_click(move |_, _, cx| {
+                    store_bio.update(cx, |s, cx| s.mutate_prefs(cx, |p| p.novel_bionic = true));
+                }),
+            ]),
+        );
+
+        let installed = crate::services::novel_addon::is_installed();
+        let busy = self.addon_busy;
+        let msg = self.addon_msg.clone();
+        let engine_row = div()
+            .flex()
+            .items_center()
+            .justify_between()
+            .gap(u(12.0))
+            .child(
+                div()
+                    .flex_1()
+                    .flex()
+                    .flex_col()
+                    .gap(u(4.0))
+                    .child(
+                        div()
+                            .text_size(u(14.0))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(rgb(CLR_TEXT))
+                            .child(if installed {
+                                "Novel Engine Active"
+                            } else {
+                                "Novel Engine Not Installed"
+                            }),
+                    )
+                    .child(
+                        div()
+                            .text_size(u(12.5))
+                            .text_color(rgb(CLR_MUTED))
+                            .child(if installed {
+                                "Rust + QuickJS LNReader v3 runtime & EPUB parser. Manage novel plugins in Extensions → Browse / Installed."
+                            } else {
+                                "Download the optional Rust + QuickJS novel engine to browse LNReader v3 extensions and read local EPUBs."
+                            }),
+                    ),
+            )
+            .child(
+                div()
+                    .flex_none()
+                    .flex()
+                    .gap(u(8.0))
+                    .when(installed, |d| {
+                        d.child(
+                            chip_button("nov-open-reader", "Open Novels", true).on_click(
+                                cx.listener(|_, _, _, cx| cx.emit(OpenNovelsTab)),
+                            ),
+                        )
+                        .child(
+                            chip_button("nov-uninstall-engine", "Uninstall Engine", false)
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    match crate::services::novel_addon::uninstall() {
+                                        Ok(()) => {
+                                            this.addon_msg = "Novel engine uninstalled.".into();
+                                        }
+                                        Err(e) => {
+                                            this.addon_msg = format!("Uninstall failed: {e}");
+                                        }
+                                    }
+                                    cx.notify();
+                                })),
+                        )
+                    })
+                    .when(!installed, |d| {
+                        d.child(
+                            chip_button(
+                                "nov-install-engine",
+                                if busy { "Installing…" } else { "Download & Install" },
+                                true,
+                            )
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                if this.addon_busy {
+                                    return;
+                                }
+                                this.addon_busy = true;
+                                this.addon_msg = "Downloading & verifying SHA-256…".into();
+                                cx.notify();
+                                cx.spawn(async move |view, cx| {
+                                    let res = cx
+                                        .background_executor()
+                                        .spawn(async move {
+                                            crate::services::novel_addon::download_and_install()
+                                        })
+                                        .await;
+                                    let _ = view.update(cx, |this, cx| {
+                                        this.addon_busy = false;
+                                        match res {
+                                            Ok(ver) => {
+                                                this.addon_msg = format!("Installed novel engine {ver}.");
+                                            }
+                                            Err(e) => {
+                                                this.addon_msg = format!("Install failed: {e}");
+                                            }
+                                        }
+                                        cx.notify();
+                                    });
+                                })
+                                .detach();
+                            })),
+                        )
+                    }),
+            );
+
+        let mut engine_rows = vec![engine_row.into_any_element()];
+        if !msg.is_empty() {
+            engine_rows.push(
+                div()
+                    .text_size(u(12.5))
+                    .text_color(rgb(CLR_MUTED))
+                    .child(msg)
+                    .into_any_element(),
+            );
+        }
+
+        div()
+            .child(section_card(
+                "Novel Reader Typography & Theme",
+                vec![
+                    font_row.into_any_element(),
+                    size_row.into_any_element(),
+                    lh_row.into_any_element(),
+                    theme_row.into_any_element(),
+                    bionic_row.into_any_element(),
+                ],
+            ))
+            .child(section_card("Novel Engine", engine_rows))
+            .into_any_element()
+    }
 }
 
 impl Render for PreferencesView {
@@ -2164,10 +2709,11 @@ impl Render for PreferencesView {
         let pane = match self.active_tab {
             0 => self.render_appearance_pane(cx),
             1 => self.render_reading_pane(cx),
-            2 => self.render_downloads_pane(cx),
-            3 => self.render_storage_network_pane(cx),
-            4 => self.render_sync_pane(cx),
-            5 => self.render_backups_pane(cx),
+            2 => self.render_novels_pane(cx),
+            3 => self.render_downloads_pane(cx),
+            4 => self.render_storage_network_pane(cx),
+            5 => self.render_sync_pane(cx),
+            6 => self.render_backups_pane(cx),
             _ => self.render_privacy_pane(cx),
         };
 
@@ -2199,8 +2745,8 @@ impl Render for PreferencesView {
                                     .child(pane)
                                     .with_animation(
                                         ("prefs-pane", self.active_tab),
-                                        crate::fast_anim(),
-                                        |d, t| d.pt(u(14.0 * (1.0 - t))).opacity(0.35 + 0.65 * t),
+                                        crate::snap_anim(),
+                                        |d, t| d.pt(u(6.0 * (1.0 - t))).opacity(0.45 + 0.55 * t),
                                     ),
                             ),
                     ),
@@ -2214,30 +2760,33 @@ fn section_card(title: &'static str, rows: Vec<AnyElement>) -> gpui::Div {
         .mb(u(16.0))
         .rounded(u(crate::R_LG))
         .border_1()
-        .border_color(crate::rgb(CLR_RULE))
+        .border_color(crate::rgb(CLR_LINE))
         .bg(crate::rgb(CLR_SURFACE))
-        .px(u(20.0))
-        .py(u(18.0))
+        .shadow(crate::shadow_card())
+        .p(u(18.0))
+        .flex()
+        .flex_col()
+        .gap(u(10.0))
         .child(
             div()
-                .mb(u(10.0))
-                .pb(u(10.0))
-                .border_b_1()
-                .border_color(crate::rgb(CLR_RULE))
-                .flex()
-                .items_center()
-                .gap(u(8.0))
-                .child(div().w(u(2.0)).h(u(11.0)).rounded(u(1.0)).bg(crate::rgb(CLR_ACCENT)))
-                .child(
-                    div()
-                        .font_family(fonts::mono())
-                        .text_size(u(10.5))
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(crate::rgb(CLR_ACCENT_FG))
-                        .child(title.to_uppercase()),
-                ),
+                .font_family(fonts::mono())
+                .text_size(u(10.0))
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(crate::rgb(CLR_MUTED))
+                .child(title.to_uppercase()),
         )
-        .children(rows)
+        .child(
+            div()
+                .w_full()
+                .rounded(u(crate::R_MD))
+                .bg(crate::rgb(CLR_BG))
+                .border_1()
+                .border_color(crate::rgb(CLR_RULE))
+                .px(u(14.0))
+                .flex()
+                .flex_col()
+                .children(rows),
+        )
 }
 
 fn setting_row(title: &'static str, note: String, controls: gpui::Div) -> gpui::Div {

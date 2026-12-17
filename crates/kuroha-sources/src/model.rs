@@ -329,6 +329,8 @@ pub struct SourceConfig {
     pub script: Option<String>,
     #[serde(default)]
     pub origin_repo: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub icon_url: Option<String>,
 }
 
 fn default_lazy_attrs() -> Vec<String> {

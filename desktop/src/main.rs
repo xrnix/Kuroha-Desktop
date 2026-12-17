@@ -33,8 +33,8 @@ pub use services::{
 };
 pub use tokens::{fonts, *};
 
-use browse::{BrowseView, OpenSeries};
-use catalog::ExtensionCatalog;
+use browse::{BrowseView, OpenNovel, OpenSeries};
+use catalog::{BrowseNovelPlugin, ExtensionCatalog, NovelPluginsChanged};
 use explore::DiscoverView;
 use futures::channel::oneshot;
 use gpui::{
@@ -490,6 +490,7 @@ enum Tab {
     Library,
     Updates,
     DiscoverView,
+    Stats,
     Search,
     DownloadManager,
     BrowseView,
@@ -504,6 +505,7 @@ impl Tab {
             Self::Library => "LIBRARY",
             Self::Updates => "FEED",
             Self::DiscoverView => "EXPLORE",
+            Self::Stats => "STATS",
             Self::BrowseView => "BROWSE",
             Self::Search => "SEARCH",
             Self::DownloadManager => "DOWNLOADS",
@@ -523,11 +525,14 @@ struct Root {
     browse: Entity<BrowseView>,
     global: Entity<global::MultiSourceSearch>,
     explore: Option<Entity<DiscoverView>>,
+    stats: Option<Entity<pages::stats_view::StatsView>>,
+    installed_novel_plugins: Vec<services::novel_addon::NovelPluginInfo>,
     catalog: Option<Entity<ExtensionCatalog>>,
     settings: Option<Entity<settings::PreferencesView>>,
     manga: Option<(Entity<SeriesDrawer>, Subscription)>,
     migrate: Option<(Entity<migrate::MigrationView>, Subscription)>,
     reader: Option<(Entity<ChapterReader>, Subscription)>,
+    novel_reader: Option<(Entity<pages::novel_reader::NovelReaderView>, Subscription)>,
     palette: Option<palette::CommandPalette>,
     check: Option<Entity<challenge::HealthProbe>>,
     check_sub: Option<Subscription>,
@@ -537,6 +542,9 @@ struct Root {
     sidebar_moves: usize,
     icons: covers::CoverStore,
     focus: gpui::FocusHandle,
+    pin_locked: bool,
+    pin_input: Entity<controls::InputField>,
+    pin_error: String,
     _subs: Vec<Subscription>,
 }
 
@@ -584,6 +592,7 @@ impl Root {
                                     &input.source_catalog,
                                     input.prefer_rust,
                                     input.force_full_merge,
+                                    &input.prefs,
                                     &input.data_dir,
                                 )
                             })
@@ -667,6 +676,7 @@ impl Root {
                                         &input.source_catalog,
                                         input.prefer_rust,
                                         input.force_full_merge,
+                                        &input.prefs,
                                         &input.data_dir,
                                     )
                                 })
@@ -687,6 +697,8 @@ impl Root {
             let guard = st.read(cx);
             let cfg = guard.prefs();
             set_ui_scale(guard.ui_scale());
+            set_light(cfg.light_theme);
+            set_color_scheme(ColorScheme::from_id(&cfg.color_scheme));
             downloads::apply(&cfg.download_dir, cfg.download_format);
             page_cache::configure_cache_cap_mb(guard.page_cache_limit_mb());
             solver::set_url(guard.active_solver_url());
@@ -712,6 +724,24 @@ impl Root {
                     .update(cx, |r, cx| r.refresh_enabled_rust_sources_if_changed(cx));
             }),
             cx.subscribe_in(&brw, window, |root, _, ev: &OpenSeries, win, cx| root.show_series_drawer(ev, win, cx)),
+            cx.subscribe_in(&brw, window, |root, _, ev: &OpenNovel, win, cx| {
+                let host = root.registry.read(cx).host().clone();
+                let source = SourceHandle {
+                    host,
+                    id: format!("{}{}", store::NOVEL_SOURCE_PREFIX, ev.plugin_id),
+                    name: ev.plugin_name.clone(),
+                    lang: "en".into(),
+                    base_url: String::new(),
+                    installed: true,
+                };
+                let manga = serde_json::json!({
+                    "title": ev.title,
+                    "url": ev.novel_path,
+                    "thumbnailUrl": ev.cover,
+                    "_is_novel": true,
+                });
+                root.show_series_drawer(&OpenSeries { source, manga }, win, cx);
+            }),
             cx.subscribe_in(&glb, window, |root, _, ev: &OpenSeries, win, cx| root.show_series_drawer(ev, win, cx)),
             cx.subscribe_in(&lib, window, |root, _, ev: &OpenSeries, win, cx| root.show_series_drawer(ev, win, cx)),
             cx.subscribe_in(&lib, window, |root, _, ev: &ResumeReading, win, cx| root.resume(ev, win, cx)),
@@ -728,6 +758,7 @@ impl Root {
             Ok("home") => Tab::LibraryView,
             Ok("library") => Tab::Library,
             Ok("explore") => Tab::DiscoverView,
+            Ok("stats") => Tab::Stats,
             Ok("browse") => Tab::BrowseView,
             Ok("extensions") => Tab::Extensions,
             Ok("settings") => Tab::PreferencesView,
@@ -753,11 +784,57 @@ impl Root {
 
         let settings = (tab == Tab::PreferencesView).then(|| {
             let (s, r) = (store.clone(), registry.clone());
-            cx.new(|cx| settings::PreferencesView::new(s, r, cx))
+            let entity = cx.new(|cx| settings::PreferencesView::new(s, r, cx));
+            subs.push(cx.subscribe_in(&entity, window, |root, _, _: &settings::OpenNovelsTab, win, cx| {
+                root.show(Tab::Extensions, win, cx);
+            }));
+            entity
         });
+        let stats = (tab == Tab::Stats).then(|| {
+            let s = store.clone();
+            cx.new(|_| pages::stats_view::StatsView::new(s))
+        });
+        if services::novel_addon::is_installed() {
+            cx.spawn(async move |weak, cx| {
+                let list = cx
+                    .background_executor()
+                    .spawn(async { services::novel_addon::get_installed_plugins().unwrap_or_default() })
+                    .await;
+                let _ = weak.update(cx, |root, cx| {
+                    root.installed_novel_plugins = list;
+                    cx.notify();
+                });
+            })
+            .detach();
+        }
+        let pin_locked = !store.read(cx).prefs().app_lock_pin_hash.is_empty();
+        let pin_input = cx.new(|cx| {
+            let mut f = controls::InputField::new("Enter PIN to unlock…", cx);
+            f.icon = false;
+            f.secret = true;
+            f
+        });
+        subs.push(cx.subscribe_in(&pin_input, window, |root, _, _: &controls::InputSignal, win, cx| {
+            root.try_unlock_pin(win, cx);
+        }));
         let catalog = (tab == Tab::Extensions).then(|| {
             let (r, s, c) = (registry.clone(), store.clone(), cache.clone());
-            cx.new(|cx| ExtensionCatalog::new(r, s, c, cx))
+            let entity = cx.new(|cx| ExtensionCatalog::new(r, s, c, cx));
+            subs.push(cx.subscribe_in(
+                &entity,
+                window,
+                |root, _, ev: &BrowseNovelPlugin, win, cx| {
+                    root.open_novel_plugin_in_browse(&ev.0, win, cx);
+                },
+            ));
+            subs.push(cx.subscribe(
+                &entity,
+                |root, _, ev: &NovelPluginsChanged, cx| {
+                    root.installed_novel_plugins = ev.0.clone();
+                    cx.notify();
+                },
+            ));
+            entity
         });
         let collection = (tab == Tab::Library).then(|| {
             let (s, r, c) = (store.clone(), registry.clone(), cache.clone());
@@ -790,11 +867,14 @@ impl Root {
             browse,
             global,
             explore,
+            stats,
+            installed_novel_plugins: Vec::new(),
             catalog,
             settings,
             manga: None,
             migrate: None,
             reader: None,
+            novel_reader: None,
             palette: None,
             check: None,
             check_sub: None,
@@ -804,8 +884,32 @@ impl Root {
             sidebar_moves: 0,
             icons: Default::default(),
             focus,
+            pin_locked,
+            pin_input,
+            pin_error: String::new(),
             _subs: subs,
         }
+    }
+
+    fn try_unlock_pin(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let entered = self.pin_input.read(cx).text.trim().to_string();
+        let expected = self.store.read(cx).prefs().app_lock_pin_hash.clone();
+        if expected.is_empty() || store::hash_app_pin(&entered) == expected {
+            self.pin_locked = false;
+            self.pin_error.clear();
+            self.pin_input.update(cx, |f, cx| {
+                f.text.clear();
+                cx.notify();
+            });
+            self.focus.focus(window, cx);
+        } else {
+            self.pin_error = "Incorrect PIN. Try again.".into();
+            self.pin_input.update(cx, |f, cx| {
+                f.text.clear();
+                cx.notify();
+            });
+        }
+        cx.notify();
     }
 
     fn reconcile_nsfw_shelves(&mut self, cx: &mut Context<Self>) {
@@ -899,17 +1003,77 @@ impl Root {
                 ));
                 self.explore = Some(entity);
             }
+            Tab::Stats if self.stats.is_none() => {
+                let st = self.store.clone();
+                self.stats = Some(cx.new(|_| pages::stats_view::StatsView::new(st)));
+            }
             Tab::Extensions if self.catalog.is_none() => {
                 let (reg, st, cache) = (self.registry.clone(), self.store.clone(), self.cache.clone());
-                self.catalog = Some(cx.new(|cx| ExtensionCatalog::new(reg, st, cache, cx)));
+                let entity = cx.new(|cx| ExtensionCatalog::new(reg, st, cache, cx));
+                self._subs.push(cx.subscribe_in(
+                    &entity,
+                    window,
+                    |root, _, ev: &BrowseNovelPlugin, win, cx| {
+                        root.open_novel_plugin_in_browse(&ev.0, win, cx);
+                    },
+                ));
+                self._subs.push(cx.subscribe(
+                    &entity,
+                    |root, _, ev: &NovelPluginsChanged, cx| {
+                        root.installed_novel_plugins = ev.0.clone();
+                        cx.notify();
+                    },
+                ));
+                self.catalog = Some(entity);
             }
             Tab::PreferencesView if self.settings.is_none() => {
                 let (st, reg) = (self.store.clone(), self.registry.clone());
-                self.settings = Some(cx.new(|cx| settings::PreferencesView::new(st, reg, cx)));
+                let entity = cx.new(|cx| settings::PreferencesView::new(st, reg, cx));
+                self._subs.push(cx.subscribe_in(&entity, window, |root, _, _: &settings::OpenNovelsTab, win, cx| {
+                    root.show(Tab::Extensions, win, cx);
+                }));
+                self.settings = Some(entity);
             }
             _ => {}
         }
         cx.notify();
+    }
+
+    fn open_novel_plugin_in_browse(
+        &mut self,
+        plugin_id: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let plugin = self
+            .installed_novel_plugins
+            .iter()
+            .find(|p| p.id == plugin_id)
+            .cloned()
+            .unwrap_or_else(|| services::novel_addon::NovelPluginInfo {
+                id: plugin_id.to_string(),
+                name: plugin_id.to_string(),
+                lang: String::new(),
+                version: String::new(),
+                site: String::new(),
+                icon_url: String::new(),
+                script_url: String::new(),
+                is_installed: true,
+            });
+        let dom = services::novel_addon::normalize_domain(&plugin.site);
+        let paired_manga_id = if !dom.is_empty() {
+            self.registry
+                .read(cx)
+                .browsable(self.store.read(cx))
+                .into_iter()
+                .find(|s| services::novel_addon::normalize_domain(&s.base_url) == dom)
+                .map(|s| s.id)
+        } else {
+            None
+        };
+        self.show(Tab::BrowseView, window, cx);
+        self.browse
+            .update(cx, |b, cx| b.open_novel_source(plugin, paired_manga_id, cx));
     }
 
     fn show_series_drawer(&mut self, ev: &OpenSeries, window: &mut Window, cx: &mut Context<Self>) {
@@ -1011,6 +1175,26 @@ impl Root {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if source.id.starts_with(store::NOVEL_SOURCE_PREFIX) {
+            let st = self.store.clone();
+            let entity = cx.new(|cx| {
+                pages::novel_reader::NovelReaderView::open_from_series(
+                    source, st, manga, chapters, index, window, cx,
+                )
+            });
+            let sub = cx.subscribe_in(
+                &entity,
+                window,
+                |root, _, _: &pages::novel_reader::CloseNovelReader, win, cx| {
+                    root.novel_reader = None;
+                    root.focus.focus(win, cx);
+                    cx.notify();
+                },
+            );
+            self.novel_reader = Some((entity, sub));
+            cx.notify();
+            return;
+        }
         let (cache, st) = (self.cache.clone(), self.store.clone());
         let entity = cx.new(|cx| ChapterReader::new(source, cache, st, manga, chapters, index, page, window, cx));
         let sub = cx.subscribe_in(&entity, window, |root, view, _: &ReaderSignal, win, cx| {
@@ -1049,6 +1233,7 @@ impl Root {
                                         &input.source_catalog,
                                         input.prefer_rust,
                                         input.force_full_merge,
+                                        &input.prefs,
                                         &input.data_dir,
                                     )
                                 })
@@ -1080,6 +1265,9 @@ impl Root {
         if let Some((reader, _)) = &self.reader {
             return shell.child(reader.clone()).children(self.check.clone());
         }
+        if let Some((nreader, _)) = &self.novel_reader {
+            return shell.child(nreader.clone()).children(self.check.clone());
+        }
 
         let active_screen: AnyElement = if let Some((mig, _)) = &self.migrate {
             mig.clone().into_any_element()
@@ -1093,6 +1281,11 @@ impl Root {
                     .unwrap_or_else(|| div().into_any_element()),
                 Tab::DiscoverView => self
                     .explore
+                    .clone()
+                    .map(IntoElement::into_any_element)
+                    .unwrap_or_else(|| div().into_any_element()),
+                Tab::Stats => self
+                    .stats
                     .clone()
                     .map(IntoElement::into_any_element)
                     .unwrap_or_else(|| div().into_any_element()),
@@ -1127,14 +1320,19 @@ impl Root {
                 .absolute()
                 .inset_0()
                 .bg(rgb(CLR_BG))
+                .shadow(shadow_floating())
                 .occlude()
                 .child(view)
                 .with_animation(
                     ("panel", self.panel_moves),
-                    modal_anim(),
+                    sheet_anim(),
                     move |d, t| {
                         let op = from_op + (to_op - from_op) * t;
-                        let offset = if panel_open { 12.0 * (1.0 - t) } else { 0.0 };
+                        let offset = if panel_open {
+                            14.0 * (1.0 - t)
+                        } else {
+                            8.0 * t
+                        };
                         d.pt(u(offset)).opacity(op)
                     },
                 )
@@ -1172,6 +1370,10 @@ impl Root {
                 let accel = ev.keystroke.modifiers.platform || ev.keystroke.modifiers.control;
                 if ev.keystroke.key == "l" && ev.keystroke.modifiers.shift && accel {
                     toggle_theme();
+                    let next_light = is_light();
+                    root.store.update(cx, |s, cx| {
+                        s.mutate_prefs(cx, |p| p.light_theme = next_light);
+                    });
                     win.refresh();
                 }
             }))
@@ -1189,8 +1391,8 @@ impl Root {
                             .child(active_screen)
                             .with_animation(
                                 ("tab-enter", self.tab as usize),
-                                fast_anim(),
-                                |d, t| d.pt(u(8.0 * (1.0 - t))).opacity(0.4 + 0.6 * t),
+                                snap_anim(),
+                                |d, t| d.pt(u(5.0 * (1.0 - t))).opacity(0.45 + 0.55 * t),
                             ),
                     )
                     .children(side_panel)
@@ -1199,6 +1401,79 @@ impl Root {
             .children(self.palette(cx))
             .children(self.check.clone())
             .children(banner_allowed.then(|| self.banner.clone()))
+            .when(self.pin_locked, |d| {
+                let err = self.pin_error.clone();
+                d.child(
+                    div()
+                        .id("app-pin-lock-overlay")
+                        .absolute()
+                        .inset_0()
+                        .bg(rgb(CLR_BG))
+                        .occlude()
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .child(
+                            div()
+                                .w(u(340.0))
+                                .p(u(24.0))
+                                .rounded(u(R_LG))
+                                .bg(surface_sheen())
+                                .border_1()
+                                .border_color(rgb(CLR_LINE))
+                                .shadow(shadow_floating())
+                                .flex()
+                                .flex_col()
+                                .gap(u(14.0))
+                                .child(
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .gap(u(10.0))
+                                        .child(tinted_svg("icons/shield.svg", 20.0, CLR_ACCENT))
+                                        .child(
+                                            div()
+                                                .text_size(u(18.0))
+                                                .font_weight(FontWeight::BOLD)
+                                                .text_color(rgb(CLR_TEXT))
+                                                .child("Kuroha Locked"),
+                                        ),
+                                )
+                                .child(
+                                    div()
+                                        .text_size(u(13.0))
+                                        .text_color(rgb(CLR_MUTED))
+                                        .child("Enter your Privacy PIN to unlock the library."),
+                                )
+                                .child(self.pin_input.clone())
+                                .when(!err.is_empty(), |box_d| {
+                                    box_d.child(
+                                        div()
+                                            .text_size(u(12.0))
+                                            .text_color(rgb(CLR_ACCENT))
+                                            .child(err),
+                                    )
+                                })
+                                .child(
+                                    div()
+                                        .id("pin-unlock-btn")
+                                        .h(u(36.0))
+                                        .rounded(u(R_SM))
+                                        .bg(rgb(CLR_ACCENT))
+                                        .text_color(rgb(ON_ACCENT))
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_size(u(13.5))
+                                        .flex()
+                                        .items_center()
+                                        .justify_center()
+                                        .cursor_pointer()
+                                        .hover(|s| s.opacity(0.9))
+                                        .on_click(cx.listener(|root, _, win, cx| root.try_unlock_pin(win, cx)))
+                                        .child("Unlock"),
+                                ),
+                        ),
+                )
+            })
     }
 }
 

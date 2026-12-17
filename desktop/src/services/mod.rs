@@ -4,6 +4,7 @@ pub mod fs_watcher;
 pub mod jvm_rpc;
 pub mod jvm_runtime;
 pub mod metadata_cache;
+pub mod novel_addon;
 pub mod os_keyring;
 pub mod release_checker;
 pub mod rust_sources;

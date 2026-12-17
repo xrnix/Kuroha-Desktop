@@ -1074,7 +1074,7 @@ impl gpui::Render for DownloadManager {
         use crate::catalog::{chip, chip_button};
         use crate::{
             CLR_ACCENT, CLR_ACCENT_FG, CLR_BG, CLR_FAINT, CLR_HOVER, CLR_LINE, CLR_MUTED,
-            CLR_SURFACE, CLR_TEXT, DANGER, R_LG, R_MD, R_SM, R_XS, SUB_RAIL_GAP, SUB_RAIL_W, u,
+            CLR_RULE, CLR_SURFACE, CLR_TEXT, DANGER, R_LG, R_MD, R_SM, R_XS, SUB_RAIL_GAP, SUB_RAIL_W, u,
         };
         use gpui::{
             AnyElement, FontWeight, InteractiveElement, IntoElement, ParentElement, SharedString,
@@ -1495,7 +1495,10 @@ impl gpui::Render for DownloadManager {
                                 .id(("dl-manga", g_idx))
                                 .p(u(16.0))
                                 .rounded(u(R_LG))
-                                .bg(crate::rgb(CLR_SURFACE))
+                                .border_1()
+                                .border_color(crate::rgb(CLR_RULE))
+                                .bg(crate::surface_sheen())
+                                .shadow(crate::shadow_card())
                                 .flex()
                                 .flex_col()
                                 .child(
@@ -1727,7 +1730,10 @@ impl gpui::Render for DownloadManager {
                             div()
                                 .p(u(14.0))
                                 .rounded(u(R_LG))
-                                .bg(crate::rgb(CLR_SURFACE))
+                                .border_1()
+                                .border_color(crate::rgb(CLR_RULE))
+                                .bg(crate::surface_sheen())
+                                .shadow(crate::shadow_card())
                                 .flex()
                                 .items_center()
                                 .gap(u(14.0))

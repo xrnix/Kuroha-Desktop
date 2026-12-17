@@ -2,7 +2,7 @@
 
 use crate::controls::{InputField, InputSignal};
 use crate::*;
-use gpui::ScrollHandle;
+use gpui::{AnimationExt, ScrollHandle};
 use std::collections::HashSet;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -46,6 +46,7 @@ enum PaletteCmd {
     SurpriseMe,
     RunSync,
     FlipTheme,
+    CycleColorScheme,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -268,6 +269,22 @@ impl Root {
                 "⌘⇧L",
                 false,
                 ItemKind::Action,
+            ),
+            (
+                "Cycle color scheme",
+                "Switch editorial palette",
+                PaletteCmd::CycleColorScheme,
+                "",
+                false,
+                ItemKind::Action,
+            ),
+            (
+                "Open Reading Stats",
+                "View library analytics, genres, and chapters read",
+                PaletteCmd::GoTab(Tab::Stats),
+                "Stats",
+                false,
+                ItemKind::Navigate,
             ),
         ];
 
@@ -570,6 +587,17 @@ impl Root {
             PaletteCmd::RunSync => sync::run(self.store.clone(), cx),
             PaletteCmd::FlipTheme => {
                 crate::toggle_theme();
+                let next_light = crate::is_light();
+                self.store.update(cx, |s, cx| {
+                    s.mutate_prefs(cx, |p| p.light_theme = next_light);
+                });
+                window.refresh();
+            }
+            PaletteCmd::CycleColorScheme => {
+                let next = crate::next_color_scheme();
+                self.store.update(cx, |s, cx| {
+                    s.mutate_prefs(cx, |p| p.color_scheme = next.id().to_string());
+                });
                 window.refresh();
             }
             PaletteCmd::SearchEverySource(q) => {
@@ -745,6 +773,7 @@ impl Root {
                         d.bg(crate::rgb(CLR_HOVER))
                             .border_1()
                             .border_color(crate::rgb(CLR_LINE))
+                            .font_weight(FontWeight::MEDIUM)
                             .text_color(crate::rgb(CLR_TEXT))
                     })
                     .when(!is_on, |d| {
@@ -810,7 +839,7 @@ impl Root {
                 .child(
                     div()
                         .id("palette-box")
-                        .w(u(660.0))
+                        .w(u(640.0))
                         .max_w_full()
                         .max_h(u(540.0))
                         .flex()
@@ -818,42 +847,30 @@ impl Root {
                         .rounded(u(crate::R_LG))
                         .border_1()
                         .border_color(crate::rgb(CLR_LINE))
-                        .bg(crate::rgb(CLR_SURFACE))
-                        .shadow_lg()
+                        .bg(crate::surface_elevated())
+                        .shadow(crate::shadow_floating())
                         .overflow_hidden()
                         .on_click(|_, _, cx| cx.stop_propagation())
                         .child(
                             div()
-                                .px(u(12.0))
-                                .py(u(10.0))
+                                .px(u(14.0))
+                                .py(u(11.0))
                                 .border_b_1()
                                 .border_color(crate::rgb(CLR_RULE))
                                 .flex()
                                 .items_center()
-                                .gap(u(8.0))
+                                .gap(u(10.0))
                                 .child(
                                     div()
                                         .flex_none()
                                         .font_family(crate::fonts::mono())
-                                        .text_size(u(12.0))
+                                        .text_size(u(12.5))
                                         .font_weight(FontWeight::SEMIBOLD)
                                         .text_color(crate::rgb(CLR_ACCENT))
                                         .child(">"),
                                 )
                                 .child(div().flex_1().min_w_0().child(palette.query.clone()))
-                                .child(
-                                    div()
-                                        .flex_none()
-                                        .font_family(crate::fonts::mono())
-                                        .text_size(u(10.0))
-                                        .text_color(crate::rgb(CLR_FAINT))
-                                        .px(u(6.0))
-                                        .py(u(2.0))
-                                        .rounded(u(crate::R_XS))
-                                        .border_1()
-                                        .border_color(crate::rgb(CLR_RULE))
-                                        .child("ESC"),
-                                ),
+                                .child(crate::kbd_chip("ESC")),
                         )
                         .child(
                             div()
@@ -916,20 +933,64 @@ impl Root {
                         .child(
                             div()
                                 .px(u(14.0))
-                                .py(u(8.0))
+                                .py(u(9.0))
                                 .border_t_1()
-                                .border_color(crate::rgb(CLR_RULE))
+                                .border_color(crate::hsla(CLR_LINE, 0.65))
                                 .bg(crate::rgb(CLR_BG))
                                 .flex()
                                 .items_center()
                                 .justify_between()
                                 .font_family(crate::fonts::mono())
                                 .text_size(u(10.5))
-                                .text_color(crate::rgb(CLR_FAINT))
-                                .child("↑↓ Navigate  ·  ↵ Open  ·  Tab Scope  ·  Esc Dismiss")
+                                .text_color(crate::rgb(CLR_MUTED))
+                                .child(
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .gap(u(10.0))
+                                        .child(
+                                            div()
+                                                .flex()
+                                                .items_center()
+                                                .gap(u(5.0))
+                                                .child(crate::kbd_chip("↑↓"))
+                                                .child("Navigate"),
+                                        )
+                                        .child(
+                                            div()
+                                                .flex()
+                                                .items_center()
+                                                .gap(u(5.0))
+                                                .child(crate::kbd_chip("↵"))
+                                                .child("Open"),
+                                        )
+                                        .child(
+                                            div()
+                                                .flex()
+                                                .items_center()
+                                                .gap(u(5.0))
+                                                .child(crate::kbd_chip("Tab"))
+                                                .child("Scope"),
+                                        )
+                                        .child(
+                                            div()
+                                                .flex()
+                                                .items_center()
+                                                .gap(u(5.0))
+                                                .child(crate::kbd_chip("Esc"))
+                                                .child("Dismiss"),
+                                        ),
+                                )
                                 .child(count_label),
-                        ),
-                ),
+                        )
+                        .with_animation("palette-box-enter", crate::snap_anim(), |d, t| {
+                            d.mt(u(6.0 * (1.0 - t))).opacity(0.4 + 0.6 * t)
+                        }),
+                )
+                .with_animation("palette-bg-enter", crate::snap_anim(), |d, t| {
+                    d.opacity(t)
+                })
+                .into_any_element(),
         )
     }
 }
