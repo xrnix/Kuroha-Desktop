@@ -2,7 +2,7 @@
 
 **Kuroha** is a free, open-source, native desktop manga, manhwa, and manhua reader built with **Rust** and **GPUI**. It is designed as a fast, local-first desktop app with SQLite persistence, a native pure-Rust source engine, optional Mihon/Tachiyomi extension compatibility, offline archiving, and true cross-platform sync with [Kuroha for Android](https://github.com/xrnix/Kuroha).
 
-> **Beta Notice:** Kuroha Desktop is in active **beta** (`v0.8.5`). Core reading, library, offline downloads, extension repositories, trackers, and cross-platform sync are in place, though source-specific quirks or rough edges can still happen. Please report issues on [GitHub Issues](https://github.com/xrnix/Kuroha-Desktop/issues).
+> **Beta Notice:** Kuroha Desktop is in active **beta** (`v0.8.6`). Core reading, library, offline downloads, extension repositories, trackers, and cross-platform sync are in place, though source-specific quirks or rough edges can still happen. Please report issues on [GitHub Issues](https://github.com/xrnix/Kuroha-Desktop/issues).
 
 ---
 
@@ -49,17 +49,17 @@ Download the latest build for your platform from [GitHub Releases](https://githu
 
 ### Linux (Flatpak — recommended)
 ```bash
-flatpak install --user Kuroha-0.8.5-linux-x86_64.flatpak
+flatpak install --user Kuroha-0.8.6-linux-x86_64.flatpak
 flatpak run kuroha.xrnix.app
 ```
 
-For a portable install, extract `Kuroha-0.8.5-linux-x86_64.tar.gz` anywhere and run `Kuroha/bin/kuroha-reader`.
+For a portable install, extract `Kuroha-0.8.6-linux-x86_64.tar.gz` anywhere and run `Kuroha/bin/kuroha-reader`.
 
 ### Windows
-Run `Kuroha-Setup-0.8.5-windows-x86_64.exe` (installs to `Program Files\Kuroha` by default), or extract `Kuroha-0.8.5-windows-x86_64.zip` and run `Kuroha\kuroha-reader.exe`.
+Run `Kuroha-Setup-0.8.6-windows-x86_64.exe` (installs to `Program Files\Kuroha` by default), or extract `Kuroha-0.8.6-windows-x86_64.zip` and run `Kuroha\kuroha-reader.exe`.
 
 ### macOS (Apple Silicon)
-Open `Kuroha-0.8.5-macos-arm64.dmg` and drag **Kuroha** into **Applications**. Release builds are ad-hoc signed; if Gatekeeper blocks the first launch, right-click **Kuroha** and choose **Open**.
+Open `Kuroha-0.8.6-macos-arm64.dmg` and drag **Kuroha** into **Applications**. Release builds are ad-hoc signed; if Gatekeeper blocks the first launch, right-click **Kuroha** and choose **Open**.
 
 ---
 
@@ -134,7 +134,7 @@ cargo test --workspace
 | Generic Name | Manga Reader |
 | Package ID | `kuroha.xrnix.app` |
 | Install Directory | `Kuroha` |
-| Current Release | `v0.8.5` (Beta) — see [CHANGELOG.md](CHANGELOG.md) |
+| Current Release | `v0.8.6` (Beta) — see [CHANGELOG.md](CHANGELOG.md) |
 
 ---
 

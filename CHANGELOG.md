@@ -4,6 +4,29 @@ All notable changes to **Kuroha Desktop** (`kuroha.xrnix.app`) are documented in
 
 ---
 
+## [0.8.6] — 2026-12-17
+
+All-platform release for Linux (Flatpak + Tarball), Windows (Installer + Portable), and macOS (Apple Silicon DMG).
+
+### Manga & Webtoon Reader
+- **Unified Continuous Webtoon Strip**: Replaced bottom-scroll chapter jumps with a single multi-chapter `StripPage` list (`ListState::splice`) matching Kuroha Android—next chapters append seamlessly with zero gap, zero scroll reset, automatic chapter/read-state tracking, and a per-chapter bottom progress bar.
+- **Instant Paged Chapter Transitions**: Preloaded chapter transitions for LTR and RTL paged reading modes with zero transition delay.
+- **Arbitrary Zoom & Controls**: Added pinch-to-zoom, `Ctrl + Scroll`, and `Ctrl + / − / 0` shortcuts across Manga and Webtoon modes with an on/off toggle, plus a full tabbed Reading Settings modal (`Layout & Zoom`, `Display & Filters`, `Controls`) and an animated slide-in/out chapters drawer.
+- **Redesigned Reader Chrome**: Floating top/bottom reader HUD with cleaner visual hierarchy, scrubber, and quiet zoom indicator.
+
+### Novel Reader & LNReader Addon
+- **Full-Screen Novel Reader**: Native GPUI novel reader with 7 editorial themes, custom novel-only `.ttf`/`.otf` font loading, Bionic Reading, live preview settings modal, and matching animated open/close chapters drawer.
+- **LNReader Extension Integration**: Browse, install, and manage LNReader novel plugins directly from Extensions alongside manga sources.
+
+### Google Drive Sync (Android ↔ Desktop SCHEMA 3 Novel Parity)
+- **Novel Source & Metadata Sync**: Preserves `NOVEL_*` sources verbatim across desktop/Android sync, excludes local EPUBs, and adds backward-compatible additive SCHEMA 3 fields (`novel_bookmarks`, `novel_highlights`, `novel_reader_prefs`, `installed_novel_plugins`) with LWW merge and local persistence.
+
+### Stats & App-Wide UI Standardization
+- **Reading Stats Overhaul**: Dedicated `stats_view` with rich reading analytics and activity metrics.
+- **Unified Settings & Modal System**: Applied the recessed dark-card grouped layout (`CLR_BG` cards inside `CLR_SURFACE` with `CLR_RULE` hairline dividers, full-width segmented tabs, and unified headers/scrims) across Manga Settings, Novel Settings, App Settings, Downloads, Save & Organize, Library, Extensions, Explore, and Source Filter modals.
+
+---
+
 ## [0.8.5] — 2026-12-16
 
 All-platform release for Linux (Flatpak + Tarball), Windows (Installer + Portable), and macOS (Apple Silicon DMG).
